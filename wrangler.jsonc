@@ -19,19 +19,16 @@
     }
   ],
 
-  "durable_objects": {
-    "bindings": [
-      {
-        "name": "MONETAG_REWARD_COORDINATOR",
-        "class_name": "MonetagRewardCoordinator"
-      }
-    ]
-  },
-
   "migrations": [
     {
       "tag": "v1",
       "new_sqlite_classes": [
+        "MonetagRewardCoordinator"
+      ]
+    },
+    {
+      "tag": "v2",
+      "deleted_classes": [
         "MonetagRewardCoordinator"
       ]
     }
