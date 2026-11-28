@@ -2457,7 +2457,9 @@ async function verifyTbcSignature(request, rawBody, env) {
     throw new Error("TBC shared secret is not configured.");
   }
 
-  const timestamp = request.headers.get("X-RapidAds-Timestamp") || "";
+  const timestamp =
+    request.headers.get("X-RapidAds-Timestamp") || "";
+
   const receivedSignature =
     request.headers.get("X-RapidAds-Signature") || "";
 
@@ -2475,7 +2477,34 @@ async function verifyTbcSignature(request, rawBody, env) {
     throw new Error("Invalid TBC request signature.");
   }
 
-  const message = `${timestamp}.${rawBody}`;
+  let body;
+
+  try {
+    body = JSON.parse(rawBody);
+  } catch {
+    throw new Error("Invalid JSON request.");
+  }
+
+  const telegramId = String(body.telegram_id || "");
+  const claimId = String(body.claim_id || "");
+
+  if (!/^\d{1,20}$/.test(telegramId)) {
+    throw new Error("Invalid Telegram ID.");
+  }
+
+  // Both TBC and Cloudflare construct exactly the same
+  // canonical message, independent of JSON formatting.
+  let message;
+
+  if (claimId) {
+    if (!/^tbc_[a-f0-9-]{36}$/i.test(claimId)) {
+      throw new Error("Invalid challenge ID.");
+    }
+
+    message = `${timestamp}.${telegramId}.${claimId}`;
+  } else {
+    message = `${timestamp}.${telegramId}`;
+  }
 
   const expectedSignature = bytesToHex(
     await hmacSha256(
