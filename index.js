@@ -100,6 +100,10 @@ export default {
         return await handleLiteBitsCallback(request, env);
        }
 
+      if (path === "/daily-bonus-claim" && request.method === "POST") {
+  return await handleDailyBonusClaim(request, env);
+      }
+
       if (path === "/payment-history" && request.method === "POST") {
         return await handlePaymentHistory(request, env);
       }
