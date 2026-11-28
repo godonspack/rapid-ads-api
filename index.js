@@ -2576,7 +2576,7 @@ async function handleDailyBonusChallenge(request, env) {
       return jsonResponse({
         ok: false,
         error: "Register your FaucetPay email first."
-      }, 403);
+      }, 200);
     }
 
     if (await hasUnresolvedPayment(db, telegramId)) {
