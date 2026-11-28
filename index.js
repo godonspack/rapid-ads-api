@@ -2660,7 +2660,6 @@ async function handleDailyBonusClaim(request, env) {
   }
 
   try {
-    // Confirm the user still belongs to the required channel.
     await requireChannelAccess(db, env, telegramId);
 
     const user = await getRegisteredUser(db, telegramId);
@@ -2672,8 +2671,6 @@ async function handleDailyBonusClaim(request, env) {
       }, 403);
     }
 
-    // An unresolved payment must be reconciled before another
-    // payment attempt is permitted.
     if (await hasUnresolvedPayment(db, telegramId)) {
       return jsonResponse({
         ok: false,
@@ -2691,16 +2688,32 @@ async function handleDailyBonusClaim(request, env) {
 
     const now = unixTime();
     const claimDay = utcDateKey();
-    const rewardUnits = 20000; // 0.0002 USDT
+    const rewardUnits = 20000;
     const currency = "USDT";
 
     const paymentId = randomId("payment");
     const idempotencyKey = `rapid-ads-daily-bonus-${claimId}`;
+    const faucetpayEmail = user.faucetpay_email.trim().toLowerCase();
 
-    // Insert the daily claim and payment attempt together.
-    // The unique (telegram_id, claim_day) constraint prevents
-    // a second claim on the same UTC day.
+    // All three database operations run together:
+    // 1. Consume the user's valid, unexpired challenge.
+    // 2. Create the once-per-UTC-day claim.
+    // 3. Create exactly one payment attempt.
     const results = await db.batch([
+      db.prepare(`
+        UPDATE tbc_daily_challenges
+        SET consumed_at = ?
+        WHERE id = ?
+          AND telegram_id = ?
+          AND consumed_at IS NULL
+          AND expires_at >= ?
+      `).bind(
+        now,
+        claimId,
+        telegramId,
+        now
+      ),
+
       db.prepare(`
         INSERT INTO tbc_daily_claims (
           id,
@@ -2714,17 +2727,27 @@ async function handleDailyBonusClaim(request, env) {
           created_at,
           updated_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, 'PROCESSING', ?, ?)
+        SELECT ?, ?, ?, ?, ?, ?, ?, 'PROCESSING', ?, ?
+        WHERE EXISTS (
+          SELECT 1
+          FROM tbc_daily_challenges
+          WHERE id = ?
+            AND telegram_id = ?
+            AND consumed_at = ?
+        )
         ON CONFLICT(telegram_id, claim_day) DO NOTHING
       `).bind(
         claimId,
         telegramId,
         claimDay,
         paymentId,
-        user.faucetpay_email.trim().toLowerCase(),
+        faucetpayEmail,
         rewardUnits,
         currency,
         now,
+        now,
+        claimId,
+        telegramId,
         now
       ),
 
@@ -2746,39 +2769,53 @@ async function handleDailyBonusClaim(request, env) {
           SELECT 1
           FROM tbc_daily_claims
           WHERE id = ?
+            AND telegram_id = ?
             AND payment_id = ?
+            AND status = 'PROCESSING'
         )
         ON CONFLICT(idempotency_key) DO NOTHING
       `).bind(
         paymentId,
         telegramId,
-        user.faucetpay_email.trim().toLowerCase(),
+        faucetpayEmail,
         rewardUnits,
         currency,
         idempotencyKey,
         now,
         now,
         claimId,
+        telegramId,
         paymentId
       )
     ]);
 
-    const claimInserted =
+    const challengeConsumed =
       Number(results[0]?.meta?.changes || 0) === 1;
 
-    const paymentInserted =
+    const claimInserted =
       Number(results[1]?.meta?.changes || 0) === 1;
+
+    const paymentInserted =
+      Number(results[2]?.meta?.changes || 0) === 1;
+
+    if (!challengeConsumed) {
+      return jsonResponse({
+        ok: false,
+        status: "INVALID_CHALLENGE",
+        error: "This challenge is invalid, expired, or has already been used."
+      }, 409);
+    }
 
     if (!claimInserted || !paymentInserted) {
       return jsonResponse({
         ok: false,
         status: "ALREADY_CLAIMED",
-        error: "Today's Daily Bonus has already been claimed."
+        error: "Today's Daily Bonus has already been claimed or the payment attempt could not be created."
       }, 409);
     }
 
-    // No second payment request may be made for this claim.
-    // A missing API key is a definite pre-request failure.
+    // From this point onward, never create another payout attempt
+    // for this claim ID.
     if (!env.FAUCETPAY_API_KEY) {
       await updateDailyBonusPayment(
         db,
@@ -2808,7 +2845,7 @@ async function handleDailyBonusClaim(request, env) {
           },
           body: JSON.stringify({
             idempotency_key: idempotencyKey,
-            to: user.faucetpay_email.trim().toLowerCase(),
+            to: faucetpayEmail,
             amount: rewardUnits,
             currency
           }),
@@ -2838,7 +2875,7 @@ async function handleDailyBonusClaim(request, env) {
     try {
       result = await response.json();
     } catch {
-      // A response that cannot be interpreted is uncertain.
+      // An unreadable response has an uncertain outcome.
     }
 
     if (
@@ -2865,8 +2902,7 @@ async function handleDailyBonusClaim(request, env) {
       });
     }
 
-    // Do not assume an unsuccessful or malformed response proves
-    // that FaucetPay did not process the payment.
+    // Do not retry an unsuccessful or ambiguous response.
     await updateDailyBonusPayment(
       db,
       claimId,
