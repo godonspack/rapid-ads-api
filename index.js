@@ -104,6 +104,10 @@ export default {
   return await handleDailyBonusClaim(request, env);
       }
 
+      if (path === "/daily-bonus-status" && request.method === "POST") {
+  return await handleDailyBonusStatus(request, env);
+      }
+
       if (path === "/payment-history" && request.method === "POST") {
         return await handlePaymentHistory(request, env);
       }
@@ -2762,6 +2766,85 @@ async function handleDailyBonusClaim(request, env) {
       ok: false,
       error: error.message || "Daily Bonus processing failed."
     }, 500);
+  }
+}
+
+// ============================================================
+// DAILY BONUS ELIGIBILITY CHECK
+// ============================================================
+
+async function handleDailyBonusStatus(request, env) {
+  try {
+    const { user } = await authenticateRequest(request, env);
+    const db = getDatabase(env);
+
+    await requireChannelAccess(db, env, user.id);
+
+    const registeredUser = await getRegisteredUser(db, user.id);
+
+    if (
+      !registeredUser ||
+      !validFaucetPayEmail(registeredUser.faucetpay_email)
+    ) {
+      return jsonResponse({
+        ok: true,
+        eligible: false,
+        reason: "EMAIL_REQUIRED",
+        message: "Register your FaucetPay email first."
+      });
+    }
+
+    const claimDay = utcDateKey();
+
+    const existingClaim = await db.prepare(`
+      SELECT id, status, created_at
+      FROM tbc_daily_claims
+      WHERE telegram_id = ?
+        AND claim_day = ?
+      LIMIT 1
+    `).bind(user.id, claimDay).first();
+
+    if (existingClaim) {
+      return jsonResponse({
+        ok: true,
+        eligible: false,
+        reason: "ALREADY_CLAIMED",
+        status: existingClaim.status,
+        message: "Today's Daily Bonus has already been claimed."
+      });
+    }
+
+    const unresolvedPayment = await hasUnresolvedPayment(
+      db,
+      user.id
+    );
+
+    if (unresolvedPayment) {
+      return jsonResponse({
+        ok: true,
+        eligible: false,
+        reason: "PAYMENT_PENDING",
+        message: "An earlier payment must be reconciled first."
+      });
+    }
+
+    return jsonResponse({
+      ok: true,
+      eligible: true,
+      amount: "0.0002",
+      currency: "USDT",
+      claim_day: claimDay,
+      message: "You are eligible for today's Daily Bonus."
+    });
+
+  } catch (error) {
+    console.error("Daily Bonus eligibility error:", error);
+
+    return jsonResponse({
+      ok: false,
+      eligible: false,
+      error: "Unable to check Daily Bonus eligibility."
+    }, 400);
   }
 }
 
