@@ -102,11 +102,15 @@ export default {
 
       if (path === "/daily-bonus-claim" && request.method === "POST") {
   return await handleDailyBonusClaim(request, env);
-      }
+}
 
-      if (path === "/daily-bonus-status" && request.method === "POST") {
+if (path === "/daily-bonus-challenge" && request.method === "POST") {
+  return await handleDailyBonusChallenge(request, env);
+}
+
+if (path === "/daily-bonus-status" && request.method === "POST") {
   return await handleDailyBonusStatus(request, env);
-      }
+}
 
       if (path === "/payment-history" && request.method === "POST") {
         return await handlePaymentHistory(request, env);
