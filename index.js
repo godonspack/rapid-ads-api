@@ -2557,6 +2557,14 @@ async function handleDailyBonusChallenge(request, env) {
       }, 409);
     }
 
+    if (!CONFIG.PAYOUTS_ENABLED) {
+      return jsonResponse({
+        ok: false,
+        error: "Payouts are temporarily disabled."
+      }, 503);
+    }
+
+    const now = unixTime();
     const claimDay = utcDateKey();
 
     const existingClaim = await db.prepare(`
@@ -2574,25 +2582,35 @@ async function handleDailyBonusChallenge(request, env) {
       }, 409);
     }
 
-    const now = unixTime();
     const challengeId = randomId("tbc");
     const expiresAt = now + 300;
 
-    await db.prepare(`
-      INSERT INTO tbc_daily_challenges (
-        id,
-        telegram_id,
-        expires_at,
-        consumed_at,
-        created_at
+    // Invalidate any older unused challenges before issuing
+    // the new one. Both operations run in the same D1 batch.
+    await db.batch([
+      db.prepare(`
+        UPDATE tbc_daily_challenges
+        SET consumed_at = ?
+        WHERE telegram_id = ?
+          AND consumed_at IS NULL
+      `).bind(now, telegramId),
+
+      db.prepare(`
+        INSERT INTO tbc_daily_challenges (
+          id,
+          telegram_id,
+          expires_at,
+          consumed_at,
+          created_at
+        )
+        VALUES (?, ?, ?, NULL, ?)
+      `).bind(
+        challengeId,
+        telegramId,
+        expiresAt,
+        now
       )
-      VALUES (?, ?, ?, NULL, ?)
-    `).bind(
-      challengeId,
-      telegramId,
-      expiresAt,
-      now
-    ).run();
+    ]);
 
     return jsonResponse({
       ok: true,
