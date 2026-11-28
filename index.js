@@ -2105,16 +2105,24 @@ async function handlePaymentHistory(request, env) {
       SELECT *
       FROM (
         SELECT
-          id,
-          amount_units,
-          currency,
-          status,
-          faucetpay_reference,
-          created_at,
-          updated_at,
-          'Monetag' AS source
-        FROM payments
-        WHERE telegram_id = ?
+          p.id,
+          p.amount_units,
+          p.currency,
+          p.status,
+          p.faucetpay_reference,
+          p.created_at,
+          p.updated_at,
+          CASE
+            WHEN EXISTS (
+              SELECT 1
+              FROM tbc_daily_claims t
+              WHERE t.payment_id = p.id
+            )
+            THEN 'Daily Bonus'
+            ELSE 'Monetag'
+          END AS source
+        FROM payments p
+        WHERE p.telegram_id = ?
 
         UNION ALL
 
