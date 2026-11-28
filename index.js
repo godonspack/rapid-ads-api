@@ -3062,7 +3062,7 @@ async function updateDailyBonusPayment(
 ) {
   const now = unixTime();
 
-  await db.batch([
+  const results = await db.batch([
     db.prepare(`
       UPDATE payments
       SET status = ?,
@@ -3081,4 +3081,16 @@ async function updateDailyBonusPayment(
         AND status = 'PROCESSING'
     `).bind(status, now, claimId, paymentId)
   ]);
+
+  const paymentUpdated =
+    Number(results[0]?.meta?.changes || 0) === 1;
+
+  const claimUpdated =
+    Number(results[1]?.meta?.changes || 0) === 1;
+
+  if (!paymentUpdated || !claimUpdated) {
+    throw new Error(
+      "Daily Bonus payment records could not both be finalized."
+    );
+  }
 }
