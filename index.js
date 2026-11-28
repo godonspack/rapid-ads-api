@@ -2962,7 +2962,7 @@ async function handleDailyBonusClaim(request, env) {
       ok: false,
       status: "UNKNOWN",
       error: "Payment outcome requires reconciliation."
-    }, 202);
+    }, 200);
 
   } catch (error) {
     console.error("Daily Bonus claim error:", error);
