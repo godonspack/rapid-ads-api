@@ -2490,6 +2490,124 @@ async function verifyTbcSignature(request, rawBody, env) {
   return true;
 }
 
+// ============================================================
+// DAILY BONUS — ISSUE ONE-USE CLAIM CHALLENGE
+// ============================================================
+
+async function handleDailyBonusChallenge(request, env) {
+  const db = getDatabase(env);
+  const rawBody = await request.text();
+
+  if (!rawBody || rawBody.length > 5000) {
+    return jsonResponse({
+      ok: false,
+      error: "Invalid request body."
+    }, 400);
+  }
+
+  try {
+    await verifyTbcSignature(request, rawBody, env);
+  } catch (error) {
+    return jsonResponse({
+      ok: false,
+      error: "Request authentication failed."
+    }, 401);
+  }
+
+  let body;
+
+  try {
+    body = JSON.parse(rawBody);
+  } catch {
+    return jsonResponse({
+      ok: false,
+      error: "Invalid JSON."
+    }, 400);
+  }
+
+  const telegramId = String(body.telegram_id || "");
+
+  if (!/^\d{1,20}$/.test(telegramId)) {
+    return jsonResponse({
+      ok: false,
+      error: "Invalid Telegram ID."
+    }, 400);
+  }
+
+  try {
+    await requireChannelAccess(db, env, telegramId);
+
+    const user = await getRegisteredUser(db, telegramId);
+
+    if (!user || !validFaucetPayEmail(user.faucetpay_email)) {
+      return jsonResponse({
+        ok: false,
+        error: "Register your FaucetPay email first."
+      }, 403);
+    }
+
+    if (await hasUnresolvedPayment(db, telegramId)) {
+      return jsonResponse({
+        ok: false,
+        error: "An earlier payment requires reconciliation."
+      }, 409);
+    }
+
+    const claimDay = utcDateKey();
+
+    const existingClaim = await db.prepare(`
+      SELECT id
+      FROM tbc_daily_claims
+      WHERE telegram_id = ?
+        AND claim_day = ?
+      LIMIT 1
+    `).bind(telegramId, claimDay).first();
+
+    if (existingClaim) {
+      return jsonResponse({
+        ok: false,
+        error: "Today's Daily Bonus has already been claimed."
+      }, 409);
+    }
+
+    const now = unixTime();
+    const challengeId = randomId("tbc");
+    const expiresAt = now + 300;
+
+    await db.prepare(`
+      INSERT INTO tbc_daily_challenges (
+        id,
+        telegram_id,
+        expires_at,
+        consumed_at,
+        created_at
+      )
+      VALUES (?, ?, ?, NULL, ?)
+    `).bind(
+      challengeId,
+      telegramId,
+      expiresAt,
+      now
+    ).run();
+
+    return jsonResponse({
+      ok: true,
+      challenge_id: challengeId,
+      expires_at: expiresAt,
+      amount: "0.0002",
+      currency: "USDT"
+    });
+
+  } catch (error) {
+    console.error("Daily Bonus challenge error:", error);
+
+    return jsonResponse({
+      ok: false,
+      error: "Unable to issue Daily Bonus challenge."
+    }, 500);
+  }
+}
+
 async function handleDailyBonusClaim(request, env) {
   const db = getDatabase(env);
 
