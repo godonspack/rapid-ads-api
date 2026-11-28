@@ -2430,3 +2430,359 @@ async function sendFaucetPayPayment(db, env, session) {
   }
  }
 
+// ============================================================
+// RAPID ADS DAILY BONUS — TBC AUTHENTICATED CALLBACK
+// ============================================================
+
+async function verifyTbcSignature(request, rawBody, env) {
+  const secret = env.TBC_SHARED_SECRET;
+
+  if (!secret) {
+    throw new Error("TBC shared secret is not configured.");
+  }
+
+  const timestamp = request.headers.get("X-RapidAds-Timestamp") || "";
+  const receivedSignature =
+    request.headers.get("X-RapidAds-Signature") || "";
+
+  if (!/^\d{10}$/.test(timestamp)) {
+    throw new Error("Invalid TBC request timestamp.");
+  }
+
+  const requestTime = Number(timestamp);
+
+  if (Math.abs(unixTime() - requestTime) > 300) {
+    throw new Error("TBC request has expired.");
+  }
+
+  if (!/^[a-f0-9]{64}$/i.test(receivedSignature)) {
+    throw new Error("Invalid TBC request signature.");
+  }
+
+  const message = `${timestamp}.${rawBody}`;
+
+  const expectedSignature = bytesToHex(
+    await hmacSha256(
+      new TextEncoder().encode(secret),
+      message
+    )
+  );
+
+  if (!timingSafeEqual(
+    expectedSignature.toLowerCase(),
+    receivedSignature.toLowerCase()
+  )) {
+    throw new Error("TBC request authentication failed.");
+  }
+
+  return true;
+}
+
+async function handleDailyBonusClaim(request, env) {
+  const db = getDatabase(env);
+
+  // Read the raw body first. Signature verification must use
+  // the exact bytes/text sent by the TBC bot.
+  const rawBody = await request.text();
+
+  if (!rawBody || rawBody.length > 5000) {
+    return jsonResponse({
+      ok: false,
+      error: "Invalid request body."
+    }, 400);
+  }
+
+  try {
+    await verifyTbcSignature(request, rawBody, env);
+  } catch (error) {
+    return jsonResponse({
+      ok: false,
+      error: error.message
+    }, 401);
+  }
+
+  let body;
+
+  try {
+    body = JSON.parse(rawBody);
+  } catch {
+    return jsonResponse({
+      ok: false,
+      error: "Invalid JSON."
+    }, 400);
+  }
+
+  const telegramId = String(body.telegram_id || "");
+  const claimId = String(body.claim_id || "");
+
+  if (
+    !/^\d{1,20}$/.test(telegramId) ||
+    !/^tbc_[a-f0-9-]{36}$/i.test(claimId)
+  ) {
+    return jsonResponse({
+      ok: false,
+      error: "Invalid claim details."
+    }, 400);
+  }
+
+  try {
+    // Confirm the user still belongs to the required channel.
+    await requireChannelAccess(db, env, telegramId);
+
+    const user = await getRegisteredUser(db, telegramId);
+
+    if (!user || !validFaucetPayEmail(user.faucetpay_email)) {
+      return jsonResponse({
+        ok: false,
+        error: "Please register a valid FaucetPay email in Rapid Ads first."
+      }, 403);
+    }
+
+    // An unresolved payment must be reconciled before another
+    // payment attempt is permitted.
+    if (await hasUnresolvedPayment(db, telegramId)) {
+      return jsonResponse({
+        ok: false,
+        status: "BLOCKED",
+        error: "An earlier payment is still being reconciled."
+      }, 409);
+    }
+
+    if (!CONFIG.PAYOUTS_ENABLED) {
+      return jsonResponse({
+        ok: false,
+        error: "Payouts are temporarily disabled."
+      }, 503);
+    }
+
+    const now = unixTime();
+    const claimDay = utcDateKey();
+    const rewardUnits = 20000; // 0.0002 USDT
+    const currency = "USDT";
+
+    const paymentId = randomId("payment");
+    const idempotencyKey = `rapid-ads-daily-bonus-${claimId}`;
+
+    // Insert the daily claim and payment attempt together.
+    // The unique (telegram_id, claim_day) constraint prevents
+    // a second claim on the same UTC day.
+    const results = await db.batch([
+      db.prepare(`
+        INSERT INTO tbc_daily_claims (
+          id,
+          telegram_id,
+          claim_day,
+          payment_id,
+          faucetpay_email,
+          amount_units,
+          currency,
+          status,
+          created_at,
+          updated_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'PROCESSING', ?, ?)
+        ON CONFLICT(telegram_id, claim_day) DO NOTHING
+      `).bind(
+        claimId,
+        telegramId,
+        claimDay,
+        paymentId,
+        user.faucetpay_email.trim().toLowerCase(),
+        rewardUnits,
+        currency,
+        now,
+        now
+      ),
+
+      db.prepare(`
+        INSERT INTO payments (
+          id,
+          telegram_id,
+          faucetpay_email,
+          amount_units,
+          currency,
+          status,
+          idempotency_key,
+          session_id,
+          created_at,
+          updated_at
+        )
+        SELECT ?, ?, ?, ?, ?, 'PROCESSING', ?, NULL, ?, ?
+        WHERE EXISTS (
+          SELECT 1
+          FROM tbc_daily_claims
+          WHERE id = ?
+            AND payment_id = ?
+        )
+        ON CONFLICT(idempotency_key) DO NOTHING
+      `).bind(
+        paymentId,
+        telegramId,
+        user.faucetpay_email.trim().toLowerCase(),
+        rewardUnits,
+        currency,
+        idempotencyKey,
+        now,
+        now,
+        claimId,
+        paymentId
+      )
+    ]);
+
+    const claimInserted =
+      Number(results[0]?.meta?.changes || 0) === 1;
+
+    const paymentInserted =
+      Number(results[1]?.meta?.changes || 0) === 1;
+
+    if (!claimInserted || !paymentInserted) {
+      return jsonResponse({
+        ok: false,
+        status: "ALREADY_CLAIMED",
+        error: "Today's Daily Bonus has already been claimed."
+      }, 409);
+    }
+
+    // No second payment request may be made for this claim.
+    // A missing API key is a definite pre-request failure.
+    if (!env.FAUCETPAY_API_KEY) {
+      await updateDailyBonusPayment(
+        db,
+        claimId,
+        paymentId,
+        "FAILED",
+        null
+      );
+
+      return jsonResponse({
+        ok: false,
+        status: "FAILED",
+        error: "FaucetPay is not configured."
+      }, 503);
+    }
+
+    let response;
+
+    try {
+      response = await fetch(
+        `${CONFIG.FAUCETPAY_API_BASE}/send`,
+        {
+          method: "POST",
+          headers: {
+            "Authorization": `Bearer ${env.FAUCETPAY_API_KEY}`,
+            "Content-Type": "application/json"
+          },
+          body: JSON.stringify({
+            idempotency_key: idempotencyKey,
+            to: user.faucetpay_email.trim().toLowerCase(),
+            amount: rewardUnits,
+            currency
+          }),
+          signal: AbortSignal.timeout(15000)
+        }
+      );
+    } catch (error) {
+      console.error("Daily Bonus payout request error:", error);
+
+      await updateDailyBonusPayment(
+        db,
+        claimId,
+        paymentId,
+        "UNKNOWN",
+        null
+      );
+
+      return jsonResponse({
+        ok: false,
+        status: "UNKNOWN",
+        error: "Payment outcome is uncertain. Reconciliation is required."
+      }, 202);
+    }
+
+    let result = null;
+
+    try {
+      result = await response.json();
+    } catch {
+      // A response that cannot be interpreted is uncertain.
+    }
+
+    if (
+      response.ok &&
+      result?.success === true &&
+      result.data?.payout_id
+    ) {
+      const payoutId = String(result.data.payout_id);
+
+      await updateDailyBonusPayment(
+        db,
+        claimId,
+        paymentId,
+        "PAID",
+        payoutId
+      );
+
+      return jsonResponse({
+        ok: true,
+        status: "PAID",
+        amount: "0.0002",
+        currency: "USDT",
+        payout_id: payoutId
+      });
+    }
+
+    // Do not assume an unsuccessful or malformed response proves
+    // that FaucetPay did not process the payment.
+    await updateDailyBonusPayment(
+      db,
+      claimId,
+      paymentId,
+      "UNKNOWN",
+      null
+    );
+
+    return jsonResponse({
+      ok: false,
+      status: "UNKNOWN",
+      error: "Payment outcome requires reconciliation."
+    }, 202);
+
+  } catch (error) {
+    console.error("Daily Bonus claim error:", error);
+
+    return jsonResponse({
+      ok: false,
+      error: error.message || "Daily Bonus processing failed."
+    }, 500);
+  }
+}
+
+async function updateDailyBonusPayment(
+  db,
+  claimId,
+  paymentId,
+  status,
+  payoutId
+) {
+  const now = unixTime();
+
+  await db.batch([
+    db.prepare(`
+      UPDATE payments
+      SET status = ?,
+          faucetpay_reference = ?,
+          updated_at = ?
+      WHERE id = ?
+        AND status = 'PROCESSING'
+    `).bind(status, payoutId, now, paymentId),
+
+    db.prepare(`
+      UPDATE tbc_daily_claims
+      SET status = ?,
+          updated_at = ?
+      WHERE id = ?
+        AND payment_id = ?
+        AND status = 'PROCESSING'
+    `).bind(status, now, claimId, paymentId)
+  ]);
+}
