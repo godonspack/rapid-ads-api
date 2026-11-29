@@ -2583,14 +2583,14 @@ async function handleDailyBonusChallenge(request, env) {
       return jsonResponse({
         ok: false,
         error: "An earlier payment requires reconciliation."
-      }, 409);
+      }, 200);
     }
 
     if (!CONFIG.PAYOUTS_ENABLED) {
       return jsonResponse({
         ok: false,
         error: "Payouts are temporarily disabled."
-      }, 503);
+      }, 200);
     }
 
     const now = unixTime();
@@ -2608,7 +2608,7 @@ async function handleDailyBonusChallenge(request, env) {
       return jsonResponse({
         ok: false,
         error: "Today's Daily Bonus has already been claimed."
-      }, 409);
+      }, 200);
     }
 
     const challengeId = randomId("tbc");
