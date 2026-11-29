@@ -2715,7 +2715,7 @@ async function handleDailyBonusClaim(request, env) {
       return jsonResponse({
         ok: false,
         error: "Please register a valid FaucetPay email in Rapid Ads first."
-      }, 403);
+      }, 200);
     }
 
     if (await hasUnresolvedPayment(db, telegramId)) {
@@ -2723,14 +2723,14 @@ async function handleDailyBonusClaim(request, env) {
         ok: false,
         status: "BLOCKED",
         error: "An earlier payment is still being reconciled."
-      }, 409);
+      }, 200);
     }
 
     if (!CONFIG.PAYOUTS_ENABLED) {
       return jsonResponse({
         ok: false,
         error: "Payouts are temporarily disabled."
-      }, 503);
+      }, 200);
     }
 
     const now = unixTime();
@@ -2850,7 +2850,7 @@ async function handleDailyBonusClaim(request, env) {
         ok: false,
         status: "INVALID_CHALLENGE",
         error: "This challenge is invalid, expired, or has already been used."
-      }, 409);
+      }, 200);
     }
 
     if (!claimInserted || !paymentInserted) {
@@ -2858,7 +2858,7 @@ async function handleDailyBonusClaim(request, env) {
         ok: false,
         status: "ALREADY_CLAIMED",
         error: "Today's Daily Bonus has already been claimed or the payment attempt could not be created."
-      }, 409);
+      }, 200);
     }
 
     // From this point onward, never create another payout attempt
@@ -2876,7 +2876,7 @@ async function handleDailyBonusClaim(request, env) {
         ok: false,
         status: "FAILED",
         error: "FaucetPay is not configured."
-      }, 503);
+      }, 200);
     }
 
     let response;
@@ -2914,7 +2914,7 @@ async function handleDailyBonusClaim(request, env) {
         ok: false,
         status: "UNKNOWN",
         error: "Payment outcome is uncertain. Reconciliation is required."
-      }, 202);
+      }, 200);
     }
 
     let result = null;
