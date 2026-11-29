@@ -104,6 +104,10 @@ export default {
   return await handleDailyBonusClaim(request, env);
 }
 
+      if (path === "/daily-bonus-access" && request.method === "POST") {
+  return await handleDailyBonusAccess(request, env);
+      }
+
 if (path === "/daily-bonus-challenge" && request.method === "POST") {
   return await handleDailyBonusChallenge(request, env);
 }
@@ -2521,6 +2525,120 @@ async function verifyTbcSignature(request, rawBody, env) {
   }
 
   return true;
+}
+
+async function handleDailyBonusAccess(request, env) {
+  const db = getDatabase(env);
+  const rawBody = await request.text();
+
+  if (!rawBody || rawBody.length > 5000) {
+    return jsonResponse({
+      ok: false,
+      eligible: false,
+      error: "Invalid request body."
+    }, 400);
+  }
+
+  try {
+    await verifyTbcSignature(request, rawBody, env);
+  } catch (error) {
+    return jsonResponse({
+      ok: false,
+      eligible: false,
+      error: "Request authentication failed."
+    }, 401);
+  }
+
+  let body;
+
+  try {
+    body = JSON.parse(rawBody);
+  } catch {
+    return jsonResponse({
+      ok: false,
+      eligible: false,
+      error: "Invalid JSON."
+    }, 400);
+  }
+
+  const telegramId = String(body.telegram_id || "");
+
+  if (!/^\d{1,20}$/.test(telegramId)) {
+    return jsonResponse({
+      ok: false,
+      eligible: false,
+      error: "Invalid Telegram ID."
+    }, 400);
+  }
+
+  try {
+    // Verify official Telegram channel membership.
+    await requireChannelAccess(db, env, telegramId);
+
+    // Verify FaucetPay registration.
+    const user = await getRegisteredUser(db, telegramId);
+
+    if (!user || !validFaucetPayEmail(user.faucetpay_email)) {
+      return jsonResponse({
+        ok: true,
+        eligible: false,
+        error: "Register your FaucetPay email first."
+      });
+    }
+
+    // Block unresolved payments.
+    if (await hasUnresolvedPayment(db, telegramId)) {
+      return jsonResponse({
+        ok: true,
+        eligible: false,
+        error: "An earlier payment requires reconciliation."
+      });
+    }
+
+    // Check payout availability.
+    if (!CONFIG.PAYOUTS_ENABLED) {
+      return jsonResponse({
+        ok: true,
+        eligible: false,
+        error: "Payouts are temporarily disabled."
+      });
+    }
+
+    // Check whether today's bonus has already been claimed.
+    const claimDay = utcDateKey();
+
+    const existingClaim = await db.prepare(`
+      SELECT id
+      FROM tbc_daily_claims
+      WHERE telegram_id = ?
+        AND claim_day = ?
+      LIMIT 1
+    `).bind(telegramId, claimDay).first();
+
+    if (existingClaim) {
+      return jsonResponse({
+        ok: true,
+        eligible: false,
+        error: "Today's Daily Bonus has already been claimed."
+      });
+    }
+
+    return jsonResponse({
+      ok: true,
+      eligible: true,
+      amount: "0.0002",
+      currency: "USDT"
+    });
+
+  } catch (error) {
+    console.error("Daily Bonus access error:", error);
+
+    return jsonResponse({
+      ok: false,
+      eligible: false,
+      error: "Unable to verify Daily Bonus eligibility."
+    }, 500);
+  }
 }
 
 // ============================================================
