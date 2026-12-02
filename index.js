@@ -2145,6 +2145,7 @@ async function handlePaymentHistory(request, env) {
           currency,
           status,
           faucetpay_reference,
+          NULL AS session_id,
           created_at,
           updated_at,
           'TELEMONIX' AS source
