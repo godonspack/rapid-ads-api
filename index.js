@@ -2192,10 +2192,12 @@ async function handlePaymentStatus(request, env) {
       SELECT
         ms.ymid,
         ms.status AS session_status,
+        p.id AS payment_id,
         p.amount_units,
         p.currency,
         p.status AS payment_status,
-        p.faucetpay_reference
+        p.faucetpay_reference,
+        p.updated_at AS payment_updated_at
       FROM monetag_sessions ms
       LEFT JOIN payments p
         ON p.session_id = ms.id
@@ -2212,9 +2214,55 @@ async function handlePaymentStatus(request, env) {
       });
     }
 
+    let paymentStatus = payment.payment_status;
+
+    // Strict 30-second UNKNOWN timeout.
+    if (
+      paymentStatus === "UNKNOWN" &&
+      payment.payment_id &&
+      Number.isFinite(Number(payment.payment_updated_at))
+    ) {
+      const now = unixTime();
+      const unknownSince = Number(payment.payment_updated_at);
+      const elapsed = now - unknownSince;
+
+      if (elapsed >= 30) {
+        const update = await db.prepare(`
+          UPDATE payments
+          SET status = 'FAILED',
+              updated_at = ?
+          WHERE id = ?
+            AND status = 'UNKNOWN'
+            AND updated_at = ?
+        `).bind(
+          now,
+          payment.payment_id,
+          unknownSince
+        ).run();
+
+        if (Number(update.meta?.changes || 0) === 1) {
+          paymentStatus = "FAILED";
+
+          console.log(
+            "FaucetPay UNKNOWN payment automatically marked FAILED:",
+            payment.payment_id
+          );
+        } else {
+          // Another request may have changed the payment status.
+          const latest = await db.prepare(`
+            SELECT status
+            FROM payments
+            WHERE id = ?
+          `).bind(payment.payment_id).first();
+
+          paymentStatus = latest?.status || "UNKNOWN";
+        }
+      }
+    }
+
     const responseData = {
       ok: true,
-      status: payment.payment_status || payment.session_status || "WAITING",
+      status: paymentStatus || payment.session_status || "WAITING",
       amount_units: payment.amount_units || null,
       currency: payment.currency || null,
       faucetpay_reference: payment.faucetpay_reference || null
