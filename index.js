@@ -2122,7 +2122,7 @@ async function handlePaymentHistory(request, env) {
           p.currency,
           p.status,
           p.faucetpay_reference,
-          p.session_id,
+          ms.ymid AS ymid,
           p.created_at,
           p.updated_at, 
           CASE
@@ -2135,7 +2135,9 @@ async function handlePaymentHistory(request, env) {
             ELSE 'Monetag'
           END AS source
         FROM payments p
-        WHERE p.telegram_id = ?
+        LEFT JOIN monetag_sessions ms
+       ON ms.id = p.session_id
+       WHERE p.telegram_id = ?
 
         UNION ALL
 
