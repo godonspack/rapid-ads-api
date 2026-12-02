@@ -386,21 +386,45 @@ async function registerFaucetPayEmail(
   const normalizedEmail = email.trim().toLowerCase();
   const now = unixTime();
 
+  // Recognize the duplicate-email error raised by the D1 triggers.
+  function isFaucetPayEmailConflict(error) {
+    const message = String(error?.message || error).toLowerCase();
+
+    return message.includes(
+      "this faucetpay email is already registered"
+    );
+  }
+
+  function throwRegistrationError(error) {
+    if (isFaucetPayEmailConflict(error)) {
+      throw new Error(
+        "This FaucetPay email is already registered to another Telegram account."
+      );
+    }
+
+    throw error;
+  }
+
   const existingUser = await getRegisteredUser(db, user.id);
 
   // Existing accounts can update their email.
   // They do not need to claim another IP address.
   if (existingUser) {
-    await db.prepare(`
-      UPDATE users
-      SET faucetpay_email = ?,
-          updated_at = ?
-      WHERE telegram_id = ?
-    `).bind(
-      normalizedEmail,
-      now,
-      user.id
-    ).run();
+    try {
+      await db.prepare(`
+        UPDATE users
+        SET faucetpay_email = ?,
+            updated_at = ?
+        WHERE telegram_id = ?
+      `).bind(
+        normalizedEmail,
+        now,
+        user.id
+      ).run();
+
+    } catch (error) {
+      throwRegistrationError(error);
+    }
 
     return {
       registered: true,
@@ -413,8 +437,8 @@ async function registerFaucetPayEmail(
 
   try {
     // D1 batch executes these statements transactionally.
-    // If the IP claim violates a UNIQUE constraint,
-    // the user insertion is rolled back as well.
+    // If either insertion violates a database constraint,
+    // the registration is rolled back.
     const results = await db.batch([
       db.prepare(`
         INSERT INTO users (
@@ -459,6 +483,13 @@ async function registerFaucetPayEmail(
     };
 
   } catch (error) {
+    // Give duplicate FaucetPay email errors a clear message.
+    if (isFaucetPayEmailConflict(error)) {
+      throw new Error(
+        "This FaucetPay email is already registered to another Telegram account."
+      );
+    }
+
     if (!isConstraintError(error)) {
       throw error;
     }
@@ -470,7 +501,7 @@ async function registerFaucetPayEmail(
       WHERE ip_hash = ?
     `).bind(ipHash).first();
 
-    if (ipOwner && ipOwner.telegram_id !== user.id) {
+    if (ipOwner && String(ipOwner.telegram_id) !== String(user.id)) {
       throw new Error(
         "Registration blocked: another Telegram account has already registered from this public IP address."
       );
@@ -481,16 +512,21 @@ async function registerFaucetPayEmail(
     const currentUser = await getRegisteredUser(db, user.id);
 
     if (currentUser) {
-      await db.prepare(`
-        UPDATE users
-        SET faucetpay_email = ?,
-            updated_at = ?
-        WHERE telegram_id = ?
-      `).bind(
-        normalizedEmail,
-        now,
-        user.id
-      ).run();
+      try {
+        await db.prepare(`
+          UPDATE users
+          SET faucetpay_email = ?,
+              updated_at = ?
+          WHERE telegram_id = ?
+        `).bind(
+          normalizedEmail,
+          now,
+          user.id
+        ).run();
+
+      } catch (updateError) {
+        throwRegistrationError(updateError);
+      }
 
       return {
         registered: true,
