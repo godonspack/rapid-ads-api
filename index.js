@@ -2122,8 +2122,9 @@ async function handlePaymentHistory(request, env) {
           p.currency,
           p.status,
           p.faucetpay_reference,
+          p.session_id,
           p.created_at,
-          p.updated_at,
+          p.updated_at, 
           CASE
             WHEN EXISTS (
               SELECT 1
