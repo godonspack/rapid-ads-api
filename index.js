@@ -195,6 +195,57 @@ function randomId(prefix = "ra") {
   return prefix + "_" + crypto.randomUUID();
 }
 
+async function recordReferralAdCompletion(
+  db,
+  telegramId,
+  sessionId
+) {
+  const referral = await db.prepare(`
+    SELECT id
+    FROM referrals
+    WHERE referred_telegram_id = ?
+      AND status = 'PENDING'
+  `).bind(String(telegramId)).first();
+
+  if (!referral) {
+    return {
+      counted: false,
+      reason: "NO_PENDING_REFERRAL"
+    };
+  }
+
+  const result = await db.prepare(`
+    INSERT INTO referral_ad_completions (
+      id,
+      referral_id,
+      referred_telegram_id,
+      monetag_session_id,
+      created_at
+    )
+    VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(monetag_session_id) DO NOTHING
+  `).bind(
+    randomId("refcomp"),
+    referral.id,
+    String(telegramId),
+    String(sessionId),
+    unixTime()
+  ).run();
+
+  const counted = Number(result.meta?.changes || 0) === 1;
+
+  const totals = await db.prepare(`
+    SELECT COUNT(*) AS completion_count
+    FROM referral_ad_completions
+    WHERE referral_id = ?
+  `).bind(referral.id).first();
+
+  return {
+    counted,
+    completion_count: Number(totals?.completion_count || 0)
+  };
+}
+
 function timingSafeEqual(a, b) {
   if (typeof a !== "string" || typeof b !== "string") {
     return false;
