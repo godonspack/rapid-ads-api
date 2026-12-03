@@ -2626,6 +2626,73 @@ async function verifyTbcSignature(request, rawBody, env) {
   return true;
 }
 
+async function verifyReferralSignature(request, rawBody, env) {
+  const secret = env.REFERRAL_API_SECRET;
+
+  if (!secret) {
+    throw new Error("Referral API secret is not configured.");
+  }
+
+  const timestamp =
+    request.headers.get("X-RapidAds-Timestamp") || "";
+
+  const receivedSignature =
+    request.headers.get("X-RapidAds-Signature") || "";
+
+  if (!/^\d{10}$/.test(timestamp)) {
+    throw new Error("Invalid referral request timestamp.");
+  }
+
+  if (Math.abs(unixTime() - Number(timestamp)) > 300) {
+    throw new Error("Referral request has expired.");
+  }
+
+  if (!/^[a-f0-9]{64}$/i.test(receivedSignature)) {
+    throw new Error("Invalid referral request signature.");
+  }
+
+  let body;
+
+  try {
+    body = JSON.parse(rawBody);
+  } catch {
+    throw new Error("Invalid JSON request.");
+  }
+
+  const referredId = String(body.referred_telegram_id || "");
+  const referrerId = String(body.referrer_telegram_id || "");
+
+  if (
+    !/^\d{1,20}$/.test(referredId) ||
+    !/^\d{1,20}$/.test(referrerId)
+  ) {
+    throw new Error("Invalid referral Telegram ID.");
+  }
+
+  if (referredId === referrerId) {
+    throw new Error("Self-referrals are not allowed.");
+  }
+
+  const message =
+    `${timestamp}.${referredId}.${referrerId}`;
+
+  const expectedSignature = bytesToHex(
+    await hmacSha256(
+      new TextEncoder().encode(secret),
+      message
+    )
+  );
+
+  if (!timingSafeEqual(
+    expectedSignature.toLowerCase(),
+    receivedSignature.toLowerCase()
+  )) {
+    throw new Error("Referral request authentication failed.");
+  }
+
+  return true;
+}
+
 async function handleDailyBonusAccess(request, env) {
   const db = getDatabase(env);
   const rawBody = await request.text();
