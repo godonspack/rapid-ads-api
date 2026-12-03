@@ -80,6 +80,17 @@ export default {
         return await handleFaucetPayEmail(request, env);
       }
 
+      if (path === "/register-referral" && request.method === "POST") {
+        return await handleRegisterReferral(request, env);
+      }
+
+      if (path === "/referral-connectivity-test" && request.method === "POST") {
+  return jsonResponse({
+    ok: true,
+    message: "Rapid Ads bot successfully connected to the Worker."
+  });
+      }
+
       if (path === "/monetag-cooldown-start" && request.method === "POST") {
         return await handleMonetagCooldown(request, env);
       }
