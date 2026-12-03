@@ -200,21 +200,33 @@ async function recordReferralAdCompletion(
   telegramId,
   sessionId
 ) {
+  const referredId = String(telegramId);
+  const monetagSessionId = String(sessionId);
+
+  // Find the referred user's pending referral.
   const referral = await db.prepare(`
-    SELECT id
-    FROM referrals
-    WHERE referred_telegram_id = ?
-      AND status = 'PENDING'
-  `).bind(String(telegramId)).first();
+    SELECT
+      r.id,
+      r.referrer_telegram_id,
+      u.faucetpay_email
+    FROM referrals r
+    JOIN users u
+      ON u.telegram_id = r.referrer_telegram_id
+    WHERE r.referred_telegram_id = ?
+      AND r.status = 'PENDING'
+  `).bind(referredId).first();
 
   if (!referral) {
     return {
       counted: false,
+      qualified: false,
+      reward_created: false,
       reason: "NO_PENDING_REFERRAL"
     };
   }
 
-  const result = await db.prepare(`
+  // Record this Monetag session only once.
+  const completion = await db.prepare(`
     INSERT INTO referral_ad_completions (
       id,
       referral_id,
@@ -227,22 +239,133 @@ async function recordReferralAdCompletion(
   `).bind(
     randomId("refcomp"),
     referral.id,
-    String(telegramId),
-    String(sessionId),
+    referredId,
+    monetagSessionId,
     unixTime()
   ).run();
 
-  const counted = Number(result.meta?.changes || 0) === 1;
+  const counted =
+    Number(completion.meta?.changes || 0) === 1;
 
+  // Count all unique recorded completions for this referral.
   const totals = await db.prepare(`
     SELECT COUNT(*) AS completion_count
     FROM referral_ad_completions
     WHERE referral_id = ?
   `).bind(referral.id).first();
 
+  const completionCount =
+    Number(totals?.completion_count || 0);
+
+  // Three verified completions are required.
+  if (completionCount < 3) {
+    return {
+      counted,
+      qualified: false,
+      reward_created: false,
+      completion_count: completionCount,
+      required_completions: 3
+    };
+  }
+
+  // A registered FaucetPay email is required for the referrer.
+  const faucetpayEmail = String(
+    referral.faucetpay_email || ""
+  ).trim().toLowerCase();
+
+  if (!faucetpayEmail) {
+    return {
+      counted,
+      qualified: false,
+      reward_created: false,
+      completion_count: completionCount,
+      reason: "REFERRER_FAUCETPAY_EMAIL_MISSING"
+    };
+  }
+
+  const now = unixTime();
+
+  // The reward is 0.001 USDT.
+  // 1 USDT = 100,000,000 units.
+  const rewardUnits = 100000;
+
+  const rewardId = randomId("refreward");
+  const idempotencyKey =
+    `rapid-ads-referral-${referral.id}`;
+
+  // Qualify the referral and create its reward record.
+  // D1 batch executes these statements transactionally.
+  const results = await db.batch([
+    db.prepare(`
+      UPDATE referrals
+      SET status = 'QUALIFIED',
+          qualified_at = COALESCE(qualified_at, ?)
+      WHERE id = ?
+        AND status = 'PENDING'
+        AND (
+          SELECT COUNT(*)
+          FROM referral_ad_completions
+          WHERE referral_id = ?
+        ) >= 3
+    `).bind(
+      now,
+      referral.id,
+      referral.id
+    ),
+
+    db.prepare(`
+      INSERT INTO referral_rewards (
+        id,
+        referral_id,
+        referrer_telegram_id,
+        referred_telegram_id,
+        faucetpay_email,
+        amount_units,
+        currency,
+        status,
+        idempotency_key,
+        created_at,
+        updated_at
+      )
+      SELECT
+        ?,
+        r.id,
+        r.referrer_telegram_id,
+        r.referred_telegram_id,
+        ?,
+        ?,
+        'USDT',
+        'PENDING',
+        ?,
+        ?,
+        ?
+      FROM referrals r
+      WHERE r.id = ?
+        AND r.status = 'QUALIFIED'
+      ON CONFLICT(referral_id) DO NOTHING
+    `).bind(
+      rewardId,
+      faucetpayEmail,
+      rewardUnits,
+      idempotencyKey,
+      now,
+      now,
+      referral.id
+    )
+  ]);
+
+  const rewardCreated =
+    Number(results[1]?.meta?.changes || 0) === 1;
+
   return {
     counted,
-    completion_count: Number(totals?.completion_count || 0)
+    qualified: true,
+    reward_created: rewardCreated,
+    completion_count: completionCount,
+    required_completions: 3,
+    reward_amount_units: rewardUnits,
+    reward_currency: "USDT",
+    reward_status: "PENDING"
   };
 }
 
