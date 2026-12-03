@@ -706,6 +706,11 @@ async function handleFaucetPayEmail(request, env) {
       body.faucetpay_email
     );
 
+    await finalizePendingReferralsForUser(
+  db,
+  user.id
+);
+
     return jsonResponse({
       ok: true,
       ...result
