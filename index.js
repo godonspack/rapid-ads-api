@@ -2693,6 +2693,142 @@ async function verifyReferralSignature(request, rawBody, env) {
   return true;
 }
 
+async function finalizePendingReferralsForUser(db, telegramId) {
+  const pending = await db.prepare(`
+    SELECT
+      referred_telegram_id,
+      referrer_telegram_id,
+      created_at
+    FROM pending_referrals
+    WHERE referred_telegram_id = ?
+       OR referrer_telegram_id = ?
+  `).bind(
+    String(telegramId),
+    String(telegramId)
+  ).all();
+
+  for (const referral of pending.results || []) {
+    const referredId = String(referral.referred_telegram_id);
+    const referrerId = String(referral.referrer_telegram_id);
+
+    if (referredId === referrerId) {
+      continue;
+    }
+
+    const accounts = await db.prepare(`
+      SELECT telegram_id
+      FROM users
+      WHERE telegram_id IN (?, ?)
+    `).bind(
+      referredId,
+      referrerId
+    ).all();
+
+    if ((accounts.results || []).length !== 2) {
+      continue;
+    }
+
+    const referralId = crypto.randomUUID();
+
+    await db.batch([
+      db.prepare(`
+        INSERT OR IGNORE INTO referrals (
+          id,
+          referrer_telegram_id,
+          referred_telegram_id,
+          created_at,
+          status
+        )
+        VALUES (?, ?, ?, ?, 'PENDING')
+      `).bind(
+        referralId,
+        referrerId,
+        referredId,
+        Number(referral.created_at)
+      ),
+
+      db.prepare(`
+        DELETE FROM pending_referrals
+        WHERE referred_telegram_id = ?
+      `).bind(referredId)
+    ]);
+  }
+}
+
+
+async function handleRegisterReferral(request, env) {
+  try {
+    const rawBody = await request.text();
+
+    await verifyReferralSignature(
+      request,
+      rawBody,
+      env
+    );
+
+    const body = JSON.parse(rawBody);
+
+    const referredId = String(body.referred_telegram_id);
+    const referrerId = String(body.referrer_telegram_id);
+
+    const db = getDatabase(env);
+    const now = unixTime();
+
+    // Preserve any referral already recorded for this user.
+    const existingReferral = await db.prepare(`
+      SELECT id
+      FROM referrals
+      WHERE referred_telegram_id = ?
+    `).bind(referredId).first();
+
+    if (existingReferral) {
+      return jsonResponse({
+        ok: true,
+        recorded: true,
+        already_recorded: true
+      });
+    }
+
+    // INSERT OR IGNORE preserves the first pending attribution.
+    await db.prepare(`
+      INSERT OR IGNORE INTO pending_referrals (
+        referred_telegram_id,
+        referrer_telegram_id,
+        created_at
+      )
+      VALUES (?, ?, ?)
+    `).bind(
+      referredId,
+      referrerId,
+      now
+    ).run();
+
+    // Finalize immediately if both accounts are already registered.
+    await finalizePendingReferralsForUser(
+      db,
+      referredId
+    );
+
+    const finalized = await db.prepare(`
+      SELECT id
+      FROM referrals
+      WHERE referred_telegram_id = ?
+    `).bind(referredId).first();
+
+    return jsonResponse({
+      ok: true,
+      recorded: true,
+      finalized: Boolean(finalized)
+    });
+
+  } catch (error) {
+    return jsonResponse({
+      ok: false,
+      error: error.message
+    }, 400);
+  }
+}
+
 async function handleDailyBonusAccess(request, env) {
   const db = getDatabase(env);
   const rawBody = await request.text();
