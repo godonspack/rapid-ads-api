@@ -1766,6 +1766,12 @@ const eligibleEvent =
     session.id
   ).run();
 
+      await recordReferralAdCompletion(
+  db,
+  session.telegram_id,
+  session.id
+);
+
   return jsonResponse({
     ok: true,
     verified: true,
