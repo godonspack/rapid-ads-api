@@ -1648,22 +1648,42 @@ async function handleMonetagPostback(request, env) {
     }
 
     if (CONFIG.PAYOUTS_ENABLED) {
-      const allowedTelegramId = String(
-        env.FAUCETPAY_TEST_TELEGRAM_ID || ""
-      ).trim();
+  const allowedTelegramId = String(
+    env.FAUCETPAY_TEST_TELEGRAM_ID || ""
+  ).trim();
 
-      if (
-        !allowedTelegramId ||
-        String(session.telegram_id) !== allowedTelegramId
-      ) {
-        return jsonResponse({
-          ok: true,
-          ignored: true,
-          payout_status: "TEST_RESTRICTED",
-          message: "This account is not authorised for the temporary payout test."
-        });
-      }
+  if (
+    !allowedTelegramId ||
+    String(session.telegram_id) !== allowedTelegramId
+  ) {
+    // Validate the reward amount before recording a referral completion.
+    const restrictedRewardUnits = Number(session.reward_units);
+
+    if (
+      !Number.isSafeInteger(restrictedRewardUnits) ||
+      restrictedRewardUnits !== expectedRewardUnits
+    ) {
+      throw new Error("Invalid reward amount for this placement.");
     }
+
+    // Count the genuine Monetag completion for referral purposes only.
+    // This does NOT create a FaucetPay payment or change session status.
+    const referralResult = await recordReferralAdCompletion(
+      db,
+      session.telegram_id,
+      session.id
+    );
+
+    return jsonResponse({
+      ok: true,
+      ignored: true,
+      payout_status: "TEST_RESTRICTED",
+      referral_completion_recorded: referralResult.counted,
+      referral_completion_count: referralResult.completion_count || 0,
+      message: "Monetag completion accepted for referral tracking only. No FaucetPay payment was attempted."
+    });
+  }
+}
 
     const rewardUnits = Number(session.reward_units);
 
