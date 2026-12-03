@@ -1739,6 +1739,12 @@ const eligibleEvent =
           AND status = 'PENDING'
       `).bind(now, now, session.id).run();
 
+      await recordReferralAdCompletion(
+  db,
+  session.telegram_id,
+  session.id
+);
+
       return jsonResponse({
         ok: true,
         verified: true,
