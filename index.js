@@ -1592,10 +1592,11 @@ async function handleMonetagPostback(request, env) {
     }
 
     // Both Interstitial and Popup accept valued impressions or valued clicks.
-// Each ymid can only be rewarded once.
-const eligibleEvent =
-  ["impression", "click"].includes(event) &&
-  rewardType === "valued";
+    // Each ymid can only be rewarded once.
+    const eligibleEvent =
+      ["impression", "click"].includes(event) &&
+      rewardType === "valued";
+
     if (!eligibleEvent) {
       return jsonResponse({
         ok: true,
@@ -1698,15 +1699,19 @@ const eligibleEvent =
           AND status = 'PENDING'
       `).bind(now, session.id).run();
 
-      await recordReferralAdCompletion(
-  db,
-  session.telegram_id,
-  session.id
-);
+      const updated = Number(update.meta?.changes || 0) === 1;
+
+      if (updated) {
+        await recordReferralAdCompletion(
+          db,
+          session.telegram_id,
+          session.id
+        );
+      }
 
       return jsonResponse({
         ok: true,
-        verified: Number(update.meta?.changes || 0) === 1,
+        verified: updated,
         payout_status: "DISABLED"
       });
     }
@@ -1730,7 +1735,7 @@ const eligibleEvent =
     }
 
     if (paymentResult.status === "PAID") {
-      await db.prepare(`
+      const update = await db.prepare(`
         UPDATE monetag_sessions
         SET status = 'PAID',
             verified_at = COALESCE(verified_at, ?),
@@ -1739,49 +1744,56 @@ const eligibleEvent =
           AND status = 'PENDING'
       `).bind(now, now, session.id).run();
 
-      await recordReferralAdCompletion(
-  db,
-  session.telegram_id,
-  session.id
-);
+      const updated = Number(update.meta?.changes || 0) === 1;
+
+      if (updated) {
+        await recordReferralAdCompletion(
+          db,
+          session.telegram_id,
+          session.id
+        );
+      }
 
       return jsonResponse({
         ok: true,
-        verified: true,
+        verified: updated,
         payout_status: "PAID",
         payout_id: paymentResult.payout_id || null
       });
     }
 
     if (paymentResult.status === "UNKNOWN") {
+      const update = await db.prepare(`
+        UPDATE monetag_sessions
+        SET status = 'UNKNOWN',
+            verified_at = COALESCE(verified_at, ?)
+        WHERE id = ?
+          AND status = 'PENDING'
+      `).bind(
+        now,
+        session.id
+      ).run();
 
-  await db.prepare(`
-    UPDATE monetag_sessions
-    SET status = 'UNKNOWN',
-        verified_at = COALESCE(verified_at, ?)
-    WHERE id = ?
-      AND status = 'PENDING'
-  `).bind(
-    now,
-    session.id
-  ).run();
+      const updated = Number(update.meta?.changes || 0) === 1;
 
-      await recordReferralAdCompletion(
-  db,
-  session.telegram_id,
-  session.id
-);
+      if (updated) {
+        await recordReferralAdCompletion(
+          db,
+          session.telegram_id,
+          session.id
+        );
+      }
 
-  return jsonResponse({
-    ok: true,
-    verified: true,
-    payout_status: "UNKNOWN",
-    message: "Payment outcome is uncertain. Reconciliation is required. No retry was attempted."
-  }, 202);
-  }
+      return jsonResponse({
+        ok: true,
+        verified: updated,
+        payout_status: "UNKNOWN",
+        message: "Payment outcome is uncertain. Reconciliation is required. No retry was attempted."
+      }, 202);
+    }
 
     if (paymentResult.status === "FAILED") {
-      await db.prepare(`
+      const update = await db.prepare(`
         UPDATE monetag_sessions
         SET status = 'FAILED',
             verified_at = ?
@@ -1789,15 +1801,19 @@ const eligibleEvent =
           AND status = 'PENDING'
       `).bind(now, session.id).run();
 
-      await recordReferralAdCompletion(
-  db,
-  session.telegram_id,
-  session.id
-);
+      const updated = Number(update.meta?.changes || 0) === 1;
+
+      if (updated) {
+        await recordReferralAdCompletion(
+          db,
+          session.telegram_id,
+          session.id
+        );
+      }
 
       return jsonResponse({
         ok: true,
-        verified: true,
+        verified: updated,
         payout_status: "FAILED",
         message: "Payment failed. No retry will be attempted."
       });
