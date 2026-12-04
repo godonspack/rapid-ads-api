@@ -2235,6 +2235,16 @@ async function handleMonetagPostback(request, env) {
       }, 404);
     }
 
+    if (session.status !== "PENDING") {
+  return jsonResponse({
+    ok: true,
+    duplicate: true,
+    status: session.status,
+    referral_completion_recorded: false,
+    message: "This Monetag session is not eligible for referral completion."
+  });
+}
+
     if (CONFIG.PAYOUTS_ENABLED) {
   const allowedTelegramId = String(
     env.FAUCETPAY_TEST_TELEGRAM_ID || ""
@@ -2286,14 +2296,6 @@ async function handleMonetagPostback(request, env) {
     // Interstitial cooldown is started by finish_watch.
     if (placement === "interstitial") {
       await ensureMonetagCooldown(db, session);
-    }
-
-    if (session.status !== "PENDING") {
-      return jsonResponse({
-        ok: true,
-        duplicate: true,
-        status: session.status
-      });
     }
 
     const now = unixTime();
