@@ -152,6 +152,28 @@ if (path === "/daily-bonus-status" && request.method === "POST") {
         error: "Internal server error."
       }, 500);
     }
+  },
+
+  async scheduled(controller, env, ctx) {
+    const db = getDatabase(env);
+    const now = unixTime();
+
+    const result = await db.prepare(`
+      UPDATE referral_rewards
+      SET status = 'FAILED',
+          updated_at = ?
+      WHERE status = 'UNKNOWN'
+        AND updated_at <= ?
+    `).bind(
+      now,
+      now - 30
+    ).run();
+
+    console.log(
+      "Referral expiry recovery completed:",
+      result.meta?.changes || 0,
+      "rewards marked FAILED."
+    );
   }
 };
 
