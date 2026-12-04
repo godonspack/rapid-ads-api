@@ -155,6 +155,87 @@ if (path === "/daily-bonus-status" && request.method === "POST") {
   }
 };
 
+export class ReferralExpiry {
+  constructor(state, env) {
+    this.state = state;
+    this.env = env;
+  }
+
+  async fetch(request) {
+    if (request.method !== "POST") {
+      return new Response("Method not allowed", { status: 405 });
+    }
+
+    let body;
+
+    try {
+      body = await request.json();
+    } catch {
+      return new Response("Invalid JSON", { status: 400 });
+    }
+
+    const rewardId = String(body.reward_id || "");
+
+    if (!/^refreward_[a-zA-Z0-9_-]{1,150}$/.test(rewardId)) {
+      return new Response("Invalid reward ID", { status: 400 });
+    }
+
+    const deadline = Number(body.deadline);
+
+    if (!Number.isSafeInteger(deadline) || deadline <= 0) {
+      return new Response("Invalid deadline", { status: 400 });
+    }
+
+    await this.state.storage.put("reward_id", rewardId);
+    await this.state.storage.put("deadline", deadline);
+
+    await this.state.storage.setAlarm(deadline * 1000);
+
+    return Response.json({
+      ok: true,
+      scheduled: true,
+      deadline
+    });
+  }
+
+  async alarm() {
+    const rewardId = await this.state.storage.get("reward_id");
+    const deadline = await this.state.storage.get("deadline");
+
+    if (!rewardId || !deadline) {
+      return;
+    }
+
+    const now = Math.floor(Date.now() / 1000);
+
+    if (now < deadline) {
+      await this.state.storage.setAlarm(deadline * 1000);
+      return;
+    }
+
+    const db = this.env.RAPID_ADS_DB;
+
+    if (!db) {
+      throw new Error("RAPID_ADS_DB binding is missing.");
+    }
+
+    await db.prepare(`
+      UPDATE referral_rewards
+      SET status = 'FAILED',
+          updated_at = ?
+      WHERE id = ?
+        AND status = 'UNKNOWN'
+        AND updated_at <= ?
+    `).bind(
+      now,
+      rewardId,
+      now - 30
+    ).run();
+
+    await this.state.storage.deleteAll();
+  }
+}
+
 async function verifyReferralPayoutSignature(
   request,
   rewardId,
