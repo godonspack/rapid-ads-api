@@ -107,6 +107,10 @@ export default {
         return await handleMonetagPostback(request, env);
       }
 
+      if (path === "/referral-payout" && request.method === "POST") {
+        return await handleReferralPayout(request, env);
+      }
+
         if (path === "/referral-payout" &&request.method === "POST") {
          return await handleReferralPayout(request, env);
        }
@@ -213,6 +217,261 @@ async function verifyReferralPayoutSignature(
   }
 
   return true;
+}
+
+async function handleReferralPayout(request, env) {
+  let rewardId = "";
+
+  try {
+    if (!CONFIG.PAYOUTS_ENABLED) {
+      return jsonResponse({
+        ok: false,
+        status: "DISABLED",
+        message: "Payouts are disabled."
+      }, 403);
+    }
+
+    if (!env.FAUCETPAY_API_KEY) {
+      return jsonResponse({
+        ok: false,
+        status: "FAILED",
+        error: "FaucetPay API key is not configured."
+      }, 503);
+    }
+
+    let body;
+
+    try {
+      body = await request.json();
+    } catch {
+      return jsonResponse({
+        ok: false,
+        error: "Invalid JSON request."
+      }, 400);
+    }
+
+    rewardId = String(body?.reward_id || "").trim();
+
+    // Authenticate this exact reward ID.
+    await verifyReferralPayoutSignature(
+      request,
+      rewardId,
+      env
+    );
+
+    const db = getDatabase(env);
+
+    const reward = await db.prepare(`
+      SELECT
+        id,
+        referral_id,
+        referrer_telegram_id,
+        referred_telegram_id,
+        faucetpay_email,
+        amount_units,
+        currency,
+        status,
+        idempotency_key
+      FROM referral_rewards
+      WHERE id = ?
+    `).bind(rewardId).first();
+
+    if (!reward) {
+      return jsonResponse({
+        ok: false,
+        status: "NOT_FOUND",
+        error: "Referral reward not found."
+      }, 404);
+    }
+
+    if (reward.status !== "PENDING") {
+      return jsonResponse({
+        ok: false,
+        status: reward.status,
+        message: "This reward is not eligible for another payout attempt."
+      }, 409);
+    }
+
+    const email = String(
+      reward.faucetpay_email || ""
+    ).trim().toLowerCase();
+
+    const amountUnits = Number(reward.amount_units);
+    const currency = String(reward.currency || "").toUpperCase();
+    const idempotencyKey = String(
+      reward.idempotency_key || ""
+    );
+
+    if (
+      !email ||
+      !Number.isSafeInteger(amountUnits) ||
+      amountUnits <= 0 ||
+      currency !== "USDT" ||
+      !idempotencyKey
+    ) {
+      return jsonResponse({
+        ok: false,
+        status: "FAILED",
+        error: "Invalid referral reward payment details."
+      }, 400);
+    }
+
+    const now = unixTime();
+
+    // Atomically claim the single permitted payout attempt.
+    const claim = await db.prepare(`
+      UPDATE referral_rewards
+      SET status = 'PROCESSING',
+          updated_at = ?
+      WHERE id = ?
+        AND status = 'PENDING'
+    `).bind(now, rewardId).run();
+
+    if (Number(claim.meta?.changes || 0) !== 1) {
+      const current = await db.prepare(`
+        SELECT status
+        FROM referral_rewards
+        WHERE id = ?
+      `).bind(rewardId).first();
+
+      return jsonResponse({
+        ok: false,
+        status: current?.status || "NOT_FOUND",
+        message: "The reward could not be claimed. No payment was sent."
+      }, 409);
+    }
+
+    // Exactly one outbound request. Never retry this reward.
+    let response;
+
+    try {
+      response = await fetch(
+        `${CONFIG.FAUCETPAY_API_BASE}/send`,
+        {
+          method: "POST",
+          headers: {
+            "Authorization": `Bearer ${env.FAUCETPAY_API_KEY}`,
+            "Content-Type": "application/json"
+          },
+          body: JSON.stringify({
+            idempotency_key: idempotencyKey,
+            to: email,
+            amount: amountUnits,
+            currency
+          }),
+          signal: AbortSignal.timeout(15000)
+        }
+      );
+    } catch (error) {
+      console.error(
+        "Referral FaucetPay request error:",
+        error
+      );
+
+      await db.prepare(`
+        UPDATE referral_rewards
+        SET status = 'UNKNOWN',
+            updated_at = ?
+        WHERE id = ?
+          AND status = 'PROCESSING'
+      `).bind(unixTime(), rewardId).run();
+
+      return jsonResponse({
+        ok: false,
+        status: "UNKNOWN",
+        message: "The payment outcome is uncertain. No retry will be attempted."
+      }, 202);
+    }
+
+    let result = null;
+
+    try {
+      result = await response.json();
+    } catch {
+      result = null;
+    }
+
+    if (
+      response.ok &&
+      result?.success === true &&
+      result.data?.payout_id
+    ) {
+      const payoutId = String(result.data.payout_id);
+
+      const update = await db.prepare(`
+        UPDATE referral_rewards
+        SET status = 'PAID',
+            faucetpay_reference = ?,
+            updated_at = ?
+        WHERE id = ?
+          AND status = 'PROCESSING'
+      `).bind(
+        payoutId,
+        unixTime(),
+        rewardId
+      ).run();
+
+      if (Number(update.meta?.changes || 0) !== 1) {
+        console.error(
+          "FaucetPay confirmed referral payment, but D1 did not record PAID.",
+          rewardId,
+          payoutId
+        );
+
+        return jsonResponse({
+          ok: false,
+          status: "UNKNOWN",
+          message: "FaucetPay confirmed payment, but its result was not recorded in D1. Reconciliation is required."
+        }, 202);
+      }
+
+      return jsonResponse({
+        ok: true,
+        status: "PAID",
+        reward_id: rewardId,
+        payout_id: payoutId
+      });
+    }
+
+    // An explicit API rejection is treated as a definitive failure.
+    // Other responses may have an uncertain outcome.
+    const definitiveFailure =
+      response.status >= 400 &&
+      response.status < 500 &&
+      result?.success === false;
+
+    const finalStatus = definitiveFailure
+      ? "FAILED"
+      : "UNKNOWN";
+
+    await db.prepare(`
+      UPDATE referral_rewards
+      SET status = ?,
+          updated_at = ?
+      WHERE id = ?
+        AND status = 'PROCESSING'
+    `).bind(
+      finalStatus,
+      unixTime(),
+      rewardId
+    ).run();
+
+    return jsonResponse({
+      ok: false,
+      status: finalStatus,
+      message: definitiveFailure
+        ? "FaucetPay rejected the payment. This reward will not be retried."
+        : "The payment outcome is uncertain. Reconciliation is required; no retry will be attempted."
+    }, definitiveFailure ? 200 : 202);
+
+  } catch (error) {
+    console.error("Referral payout error:", error);
+
+    return jsonResponse({
+      ok: false,
+      error: "Referral payout processing failed."
+    }, 401);
+  }
 }
 
 // ============================================================
