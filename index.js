@@ -84,60 +84,6 @@ export default {
         return await handleRegisterReferral(request, env);
       }
 
-            // TEMPORARY: ReferralExpiry Durable Object alarm test
-      if (
-        path === "/referral-expiry-test" &&
-        request.method === "POST"
-      ) {
-        const secret = env.REFERRAL_EXPIRY_TEST_SECRET || "";
-        const supplied = request.headers.get(
-          "X-Referral-Expiry-Test-Secret"
-        ) || "";
-
-        if (!secret || !timingSafeEqual(secret, supplied)) {
-          return jsonResponse({
-            ok: false,
-            error: "Unauthorized."
-          }, 401);
-        }
-
-        // Unique synthetic ID: never a real referral reward.
-        const syntheticRewardId =
-          `refreward_alarmtest_${crypto.randomUUID()}`;
-
-        const scheduledAt = unixTime();
-
-        try {
-          const result = await scheduleReferralExpiry(
-            env,
-            syntheticRewardId,
-            scheduledAt
-          );
-
-          console.log(
-            "ReferralExpiry synthetic alarm scheduled:",
-            syntheticRewardId,
-            result.deadline
-          );
-
-          return jsonResponse({
-            ok: true,
-            test: true,
-            reward_id: syntheticRewardId,
-            scheduled: true,
-            deadline: result.deadline,
-            message: "Synthetic Durable Object alarm scheduled. No payment was attempted."
-          });
-        } catch (error) {
-          console.error("ReferralExpiry test scheduling failed:", error);
-
-          return jsonResponse({
-            ok: false,
-            error: "Could not schedule the test alarm."
-          }, 500);
-        }
-      }
-
       if (path === "/referral-connectivity-test" && request.method === "POST") {
   return jsonResponse({
     ok: true,
