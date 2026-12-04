@@ -554,11 +554,11 @@ async function handleReferralPayout(request, env) {
         );
 
         return jsonResponse({
-          ok: false,
-          status: "UNKNOWN",
-          message: "FaucetPay confirmed payment, but its result was not recorded in D1. Reconciliation is required."
-        }, 202);
-      }
+       ok: false,
+       status: "PROCESSING",
+       message: "FaucetPay confirmed payment, but its result was not recorded in D1. Manual reconciliation is required. No retry will be attempted."
+       }, 202);
+     }
 
       return jsonResponse({
         ok: true,
