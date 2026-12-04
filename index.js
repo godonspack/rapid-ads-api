@@ -107,6 +107,10 @@ export default {
         return await handleMonetagPostback(request, env);
       }
 
+        if (path === "/referral-payout" &&request.method === "POST") {
+         return await handleReferralPayout(request, env);
+       }
+
       if (path === "/litebits-callback" && request.method === "POST") {
         return await handleLiteBitsCallback(request, env);
        }
