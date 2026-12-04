@@ -295,7 +295,12 @@ export class ReferralExpiry {
       throw new Error("RAPID_ADS_DB binding is missing.");
     }
 
-    await db.prepare(`
+        console.log(
+      "ReferralExpiry alarm FIRED:",
+      rewardId
+    );
+
+    const result = await db.prepare(`
       UPDATE referral_rewards
       SET status = 'FAILED',
           updated_at = ?
@@ -307,6 +312,13 @@ export class ReferralExpiry {
       rewardId,
       now - 30
     ).run();
+
+    console.log(
+      "ReferralExpiry alarm D1 update completed:",
+      rewardId,
+      result.meta?.changes || 0,
+      "rows updated."
+    );
 
     await this.state.storage.deleteAll();
   }
