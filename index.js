@@ -296,6 +296,37 @@ async function verifyReferralPayoutSignature(
   return true;
 }
 
+async function scheduleReferralExpiry(env, rewardId, unknownAt) {
+  const namespace = env.REFERRAL_EXPIRY;
+
+  if (!namespace) {
+    throw new Error("REFERRAL_EXPIRY binding is missing.");
+  }
+
+  const id = namespace.idFromName(rewardId);
+  const stub = namespace.get(id);
+
+  const response = await stub.fetch(
+    "https://referral-expiry.internal/schedule",
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        reward_id: rewardId,
+        deadline: unknownAt + 30
+      })
+    }
+  );
+
+  if (!response.ok) {
+    throw new Error("Failed to schedule referral expiry.");
+  }
+
+  return await response.json();
+}
+
 async function handleReferralPayout(request, env) {
   let rewardId = "";
 
