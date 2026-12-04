@@ -155,6 +155,66 @@ if (path === "/daily-bonus-status" && request.method === "POST") {
   }
 };
 
+async function verifyReferralPayoutSignature(
+  request,
+  rewardId,
+  env
+) {
+  const secret = env.REFERRAL_PAYOUT_SECRET;
+
+  if (!secret) {
+    throw new Error(
+      "Referral payout secret is not configured."
+    );
+  }
+
+  const timestamp =
+    request.headers.get("X-RapidAds-Timestamp") || "";
+
+  const receivedSignature =
+    request.headers.get("X-RapidAds-Signature") || "";
+
+  if (!/^\d{10}$/.test(timestamp)) {
+    throw new Error("Invalid request timestamp.");
+  }
+
+  if (
+    Math.abs(unixTime() - Number(timestamp)) > 300
+  ) {
+    throw new Error("Request has expired.");
+  }
+
+  if (!/^[a-f0-9]{64}$/i.test(receivedSignature)) {
+    throw new Error("Invalid request signature.");
+  }
+
+  if (
+    !/^refreward_[a-zA-Z0-9_-]{1,150}$/.test(rewardId)
+  ) {
+    throw new Error("Invalid referral reward ID.");
+  }
+
+  const message = `${timestamp}.${rewardId}`;
+
+  const expectedSignature = bytesToHex(
+    await hmacSha256(
+      new TextEncoder().encode(secret),
+      message
+    )
+  );
+
+  if (
+    !timingSafeEqual(
+      expectedSignature.toLowerCase(),
+      receivedSignature.toLowerCase()
+    )
+  ) {
+    throw new Error("Referral payout authentication failed.");
+  }
+
+  return true;
+}
+
 // ============================================================
 // RESPONSE HELPERS
 // ============================================================
