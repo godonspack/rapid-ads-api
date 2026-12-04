@@ -471,25 +471,30 @@ async function handleReferralPayout(request, env) {
         }
       );
     } catch (error) {
-      console.error(
-        "Referral FaucetPay request error:",
-        error
-      );
+  console.error("Referral FaucetPay request error:", error);
 
-      await db.prepare(`
-        UPDATE referral_rewards
-        SET status = 'UNKNOWN',
-            updated_at = ?
-        WHERE id = ?
-          AND status = 'PROCESSING'
-      `).bind(unixTime(), rewardId).run();
+  const unknownAt = unixTime();
 
-      return jsonResponse({
-        ok: false,
-        status: "UNKNOWN",
-        message: "The payment outcome is uncertain. No retry will be attempted."
-      }, 202);
-    }
+  await db.prepare(`
+    UPDATE referral_rewards
+    SET status = 'UNKNOWN',
+        updated_at = ?
+    WHERE id = ?
+      AND status = 'PROCESSING'
+  `).bind(unknownAt, rewardId).run();
+
+  try {
+    await scheduleReferralExpiry(env, rewardId, unknownAt);
+  } catch (expiryError) {
+    console.error("Referral expiry scheduling error:", expiryError);
+  }
+
+  return jsonResponse({
+    ok: false,
+    status: "UNKNOWN",
+    message: "The payment outcome is uncertain. No retry will be attempted."
+  }, 202);
+}
 
     let result = null;
 
@@ -548,21 +553,28 @@ async function handleReferralPayout(request, env) {
       response.status < 500 &&
       result?.success === false;
 
-    const finalStatus = definitiveFailure
-      ? "FAILED"
-      : "UNKNOWN";
+    const finalStatus = definitiveFailure ? "FAILED" : "UNKNOWN";
+const finalUpdatedAt = unixTime();
 
-    await db.prepare(`
-      UPDATE referral_rewards
-      SET status = ?,
-          updated_at = ?
-      WHERE id = ?
-        AND status = 'PROCESSING'
-    `).bind(
-      finalStatus,
-      unixTime(),
-      rewardId
-    ).run();
+await db.prepare(`
+  UPDATE referral_rewards
+  SET status = ?,
+      updated_at = ?
+  WHERE id = ?
+    AND status = 'PROCESSING'
+`).bind(finalStatus, finalUpdatedAt, rewardId).run();
+
+if (finalStatus === "UNKNOWN") {
+  try {
+    await scheduleReferralExpiry(
+      env,
+      rewardId,
+      finalUpdatedAt
+    );
+  } catch (expiryError) {
+    console.error("Referral expiry scheduling error:", expiryError);
+  }
+}
 
     return jsonResponse({
       ok: false,
