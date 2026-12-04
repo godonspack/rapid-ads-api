@@ -111,9 +111,9 @@ export default {
         return await handleReferralPayout(request, env);
       }
 
-        if (path === "/referral-payout" &&request.method === "POST") {
-         return await handleReferralPayout(request, env);
-       }
+      if (path === "/referral-payout-auth-test" && request.method === "GET") {
+        return await handleReferralPayoutAuthTest(request, env);
+      }
 
       if (path === "/litebits-callback" && request.method === "POST") {
         return await handleLiteBitsCallback(request, env);
@@ -217,6 +217,55 @@ async function verifyReferralPayoutSignature(
   }
 
   return true;
+}
+
+  async function handleReferralPayoutAuthTest(request, env) {
+  try {
+    const rewardId = "refreward_security_test_123";
+    const timestamp = String(unixTime());
+
+    const message = `${timestamp}.${rewardId}`;
+
+    const signature = bytesToHex(
+      await hmacSha256(
+        new TextEncoder().encode(env.REFERRAL_PAYOUT_SECRET),
+        message
+      )
+    );
+
+    const testRequest = new Request(
+      "https://internal.test/referral-payout",
+      {
+        headers: {
+          "X-RapidAds-Timestamp": timestamp,
+          "X-RapidAds-Signature": signature
+        }
+      }
+    );
+
+    await verifyReferralPayoutSignature(
+      testRequest,
+      rewardId,
+      env
+    );
+
+    return jsonResponse({
+      ok: true,
+      authentication_test: "PASSED",
+      message: "Referral payout HMAC authentication is working.",
+      payment_sent: false
+    });
+
+  } catch (error) {
+    console.error("Referral payout auth test:", error);
+
+    return jsonResponse({
+      ok: false,
+      authentication_test: "FAILED",
+      message: "Referral payout authentication test failed.",
+      payment_sent: false
+    }, 500);
+  }
 }
 
 async function handleReferralPayout(request, env) {
