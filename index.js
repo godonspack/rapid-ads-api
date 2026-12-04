@@ -84,6 +84,10 @@ export default {
         return await handleRegisterReferral(request, env);
       }
 
+      if (path === "/referral-dashboard" && request.method === "POST") {
+        return await handleReferralDashboard(request, env);
+      }
+
       if (path === "/referral-connectivity-test" && request.method === "POST") {
   return jsonResponse({
     ok: true,
@@ -2854,6 +2858,152 @@ async function handleLiteBitsCallback(request, env) {
     }, 500);
   }
  }
+
+// ============================================================
+// REFERRAL DASHBOARD — READ ONLY
+// ============================================================
+
+async function handleReferralDashboard(request, env) {
+  try {
+    const { user } = await authenticateRequest(request, env);
+    const db = getDatabase(env);
+
+    await requireChannelAccess(db, env, user.id);
+
+    const summary = await db.prepare(`
+      SELECT
+        COUNT(*) AS total_referrals,
+        SUM(CASE WHEN status = 'PENDING' THEN 1 ELSE 0 END)
+          AS pending_referrals,
+        SUM(CASE WHEN status = 'QUALIFIED' THEN 1 ELSE 0 END)
+          AS qualified_referrals
+      FROM referrals
+      WHERE referrer_telegram_id = ?
+    `).bind(user.id).first();
+
+    const referralRows = await db.prepare(`
+      SELECT
+        r.id,
+        r.referred_telegram_id,
+        r.created_at,
+        r.status,
+        r.qualified_at,
+
+        (
+          SELECT COUNT(*)
+          FROM referral_ad_completions c
+          WHERE c.referral_id = r.id
+        ) AS completion_count,
+
+        rr.amount_units,
+        rr.currency,
+        rr.status AS reward_status,
+        rr.created_at AS reward_created_at,
+        rr.updated_at AS reward_updated_at,
+        rr.faucetpay_reference
+
+      FROM referrals r
+
+      LEFT JOIN referral_rewards rr
+        ON rr.referral_id = r.id
+
+      WHERE r.referrer_telegram_id = ?
+
+      ORDER BY r.created_at DESC
+      LIMIT 100
+    `).bind(user.id).all();
+
+    const rewards = await db.prepare(`
+      SELECT
+        id,
+        referred_telegram_id,
+        amount_units,
+        currency,
+        status,
+        created_at,
+        updated_at,
+        faucetpay_reference
+      FROM referral_rewards
+      WHERE referrer_telegram_id = ?
+      ORDER BY created_at DESC
+      LIMIT 100
+    `).bind(user.id).all();
+
+    return jsonResponse({
+      ok: true,
+
+      referral_link:
+        `https://t.me/rapidads_bot?start=${user.id}`,
+
+      reward_per_qualified_referral: "0.001",
+      currency: "USDT",
+      required_completions: 3,
+
+      summary: {
+        total_referrals:
+          Number(summary?.total_referrals || 0),
+
+        pending_referrals:
+          Number(summary?.pending_referrals || 0),
+
+        qualified_referrals:
+          Number(summary?.qualified_referrals || 0)
+      },
+
+      referrals: (referralRows.results || []).map(row => ({
+        referred_telegram_id: String(row.referred_telegram_id),
+        created_at: Number(row.created_at || 0),
+        status: row.status,
+        qualified_at: row.qualified_at
+          ? Number(row.qualified_at)
+          : null,
+
+        completion_count: Math.min(
+          3,
+          Number(row.completion_count || 0)
+        ),
+
+        required_completions: 3,
+
+        reward: row.amount_units == null
+          ? null
+          : {
+              amount_units: Number(row.amount_units),
+              amount_usdt:
+                Number(row.amount_units) / 100000000,
+              currency: row.currency,
+              status: row.reward_status,
+              created_at: Number(row.reward_created_at || 0),
+              updated_at: Number(row.reward_updated_at || 0),
+              faucetpay_reference:
+                row.faucetpay_reference || null
+            }
+      })),
+
+      rewards: (rewards.results || []).map(row => ({
+        id: row.id,
+        referred_telegram_id: String(row.referred_telegram_id),
+        amount_units: Number(row.amount_units),
+        amount_usdt:
+          Number(row.amount_units) / 100000000,
+        currency: row.currency,
+        status: row.status,
+        created_at: Number(row.created_at || 0),
+        updated_at: Number(row.updated_at || 0),
+        faucetpay_reference:
+          row.faucetpay_reference || null
+      }))
+    });
+
+  } catch (error) {
+    console.error("Referral dashboard error:", error);
+
+    return jsonResponse({
+      ok: false,
+      error: "Unable to load referral dashboard."
+    }, 400);
+  }
+}
 
 // ============================================================
 // PAYMENT HISTORY
