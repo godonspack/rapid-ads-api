@@ -262,6 +262,67 @@ export class ReferralExpiry {
   }
 }
 
+async function triggerAutomaticReferralPayout(rewardId, env) {
+  // Reuse the existing authenticated, single-attempt payout handler.
+  // The signature is generated inside the Worker and never exposed to clients.
+  const secret = env.REFERRAL_PAYOUT_SECRET;
+
+  if (!secret) {
+    console.error(
+      "Automatic referral payout skipped: REFERRAL_PAYOUT_SECRET is not configured.",
+      rewardId
+    );
+    return {
+      ok: false,
+      status: "PENDING",
+      reason: "REFERRAL_PAYOUT_SECRET_MISSING"
+    };
+  }
+
+  const timestamp = String(unixTime());
+  const message = `${timestamp}.${rewardId}`;
+  const signature = bytesToHex(
+    await hmacSha256(
+      new TextEncoder().encode(secret),
+      message
+    )
+  );
+
+  const internalRequest = new Request(
+    "https://rapid-ads.internal/referral-payout",
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-RapidAds-Timestamp": timestamp,
+        "X-RapidAds-Signature": signature
+      },
+      body: JSON.stringify({ reward_id: rewardId })
+    }
+  );
+
+  const response = await handleReferralPayout(internalRequest, env);
+  let result = null;
+
+  try {
+    result = await response.json();
+  } catch {
+    result = null;
+  }
+
+  console.log(
+    "Automatic referral payout result:",
+    rewardId,
+    result?.status || response.status
+  );
+
+  return result || {
+    ok: false,
+    status: "UNKNOWN",
+    reason: "EMPTY_PAYOUT_RESPONSE"
+  };
+}
+
 async function verifyReferralPayoutSignature(
   request,
   rewardId,
@@ -667,7 +728,8 @@ function randomId(prefix = "ra") {
 async function recordReferralAdCompletion(
   db,
   telegramId,
-  sessionId
+  sessionId,
+  env
 ) {
   const referredId = String(telegramId);
   const monetagSessionId = String(sessionId);
@@ -826,6 +888,32 @@ async function recordReferralAdCompletion(
   const rewardCreated =
     Number(results[1]?.meta?.changes || 0) === 1;
 
+  // Only the request that actually inserts a brand-new reward may trigger
+  // an automatic payout. Existing rewards are never retried here.
+  let payoutResult = null;
+
+  if (rewardCreated) {
+    try {
+      payoutResult = await triggerAutomaticReferralPayout(
+        rewardId,
+        env
+      );
+    } catch (error) {
+      // Keep the reward record intact if the internal trigger itself fails.
+      // Do not retry automatically on later postbacks.
+      console.error(
+        "Automatic referral payout trigger failed:",
+        rewardId,
+        error
+      );
+      payoutResult = {
+        ok: false,
+        status: "PENDING",
+        reason: "AUTOMATIC_TRIGGER_ERROR"
+      };
+    }
+  }
+
   return {
     counted,
     qualified: true,
@@ -834,7 +922,8 @@ async function recordReferralAdCompletion(
     required_completions: 3,
     reward_amount_units: rewardUnits,
     reward_currency: "USDT",
-    reward_status: "PENDING"
+    reward_status: payoutResult?.status || "PENDING",
+    payout_result: payoutResult
   };
 }
 
@@ -2273,7 +2362,8 @@ async function handleMonetagPostback(request, env) {
     const referralResult = await recordReferralAdCompletion(
       db,
       session.telegram_id,
-      session.id
+      session.id,
+      env
     );
 
     return jsonResponse({
@@ -2319,7 +2409,8 @@ async function handleMonetagPostback(request, env) {
         await recordReferralAdCompletion(
           db,
           session.telegram_id,
-          session.id
+          session.id,
+          env
         );
       }
 
@@ -2364,7 +2455,8 @@ async function handleMonetagPostback(request, env) {
         await recordReferralAdCompletion(
           db,
           session.telegram_id,
-          session.id
+          session.id,
+          env
         );
       }
 
@@ -2394,7 +2486,8 @@ async function handleMonetagPostback(request, env) {
         await recordReferralAdCompletion(
           db,
           session.telegram_id,
-          session.id
+          session.id,
+          env
         );
       }
 
@@ -2421,7 +2514,8 @@ async function handleMonetagPostback(request, env) {
         await recordReferralAdCompletion(
           db,
           session.telegram_id,
-          session.id
+          session.id,
+          env
         );
       }
 
