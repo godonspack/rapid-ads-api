@@ -414,6 +414,78 @@ async function scheduleReferralExpiry(env, rewardId, unknownAt) {
   return await response.json();
 }
 
+async function sendReferralPaymentTelegramNotification(
+  env,
+  referrerTelegramId,
+  amountUnits,
+  currency,
+  rewardId
+) {
+  const botToken = env.TELEGRAM_BOT_TOKEN;
+  const chatId = String(referrerTelegramId || "").trim();
+
+  if (!botToken || !/^\d+$/.test(chatId)) {
+    console.error(
+      "Referral payment notification skipped: Telegram bot token or referrer chat ID is unavailable.",
+      rewardId
+    );
+    return false;
+  }
+
+  const amount = (Number(amountUnits) / CONFIG.REWARD_UNITS_PER_USDT).toFixed(6);
+  const message = [
+    "🎉 <b>Referral Reward Paid Successfully!</b>",
+    "",
+    "Great news! Your referral reward has been sent successfully.",
+    "",
+    `💰 <b>Amount:</b> ${amount} ${currency}`,
+    "💳 <b>Payment Method:</b> FaucetPay",
+    "✅ <b>Status:</b> PAID",
+    "",
+    "Thank you for inviting people to Rapid Ads! 🚀",
+    "Keep referring and earning!"
+  ].join("\n");
+
+  try {
+    const response = await fetch(
+      `https://api.telegram.org/bot${botToken}/sendMessage`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          chat_id: chatId,
+          text: message,
+          parse_mode: "HTML",
+          disable_web_page_preview: true
+        }),
+        signal: AbortSignal.timeout(8000)
+      }
+    );
+
+    const result = await response.json().catch(() => null);
+
+    if (!response.ok || result?.ok !== true) {
+      console.error(
+        "Referral payment succeeded, but Telegram notification failed.",
+        rewardId,
+        response.status,
+        result?.description || "Telegram API error"
+      );
+      return false;
+    }
+
+    console.log("Referral payment Telegram notification sent.", rewardId);
+    return true;
+  } catch (error) {
+    console.error(
+      "Referral payment succeeded, but Telegram notification could not be delivered.",
+      rewardId,
+      error
+    );
+    return false;
+  }
+}
+
 async function handleReferralPayout(request, env) {
   let rewardId = "";
 
@@ -624,6 +696,16 @@ async function handleReferralPayout(request, env) {
        message: "FaucetPay confirmed payment, but its result was not recorded in D1. Manual reconciliation is required. No retry will be attempted."
        }, 202);
      }
+
+      // Notify the referrer only after D1 confirms the reward is PAID.
+      // Telegram delivery is best-effort and never changes payment status.
+      await sendReferralPaymentTelegramNotification(
+        env,
+        reward.referrer_telegram_id,
+        amountUnits,
+        currency,
+        rewardId
+      );
 
       return jsonResponse({
         ok: true,
