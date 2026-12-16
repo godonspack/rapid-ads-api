@@ -1319,18 +1319,8 @@ async function registerFaucetPayEmail(
       throw error;
     }
 
-    // Check whether another account already owns this IP.
-    const ipOwner = await db.prepare(`
-      SELECT telegram_id
-      FROM ip_registrations
-      WHERE ip_hash = ?
-    `).bind(ipHash).first();
-
-    if (ipOwner && String(ipOwner.telegram_id) !== String(user.id)) {
-      throw new Error(
-        "Registration blocked: another Telegram account has already registered from this public IP address."
-      );
-    }
+    // Shared public IP hashes are allowed. The IP hash remains stored
+    // for monitoring, but it is not an account-ownership restriction.
 
     // A concurrent registration for this same Telegram account
     // may have completed first.
