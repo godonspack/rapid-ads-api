@@ -37,6 +37,22 @@ LITEBITS_MINIMUM_EARNING_SATS: 2,
   PAYOUTS_ENABLED: true
 };
 
+
+class DeviceAdminError extends Error {
+  constructor(message = "Administrator authorization failed.") {
+    super(message);
+    this.name = "DeviceAdminError";
+  }
+}
+
+class DeviceBindingError extends Error {
+  constructor() {
+    super("This installation is already linked to another Telegram account or this account is linked to another installation. Contact support for a protected device reset.");
+    this.name = "DeviceBindingError";
+  }
+}
+
+
 // ============================================================
 // MAIN WORKER
 // ============================================================
@@ -135,6 +151,10 @@ if (path === "/daily-bonus-status" && request.method === "POST") {
   return await handleDailyBonusStatus(request, env);
 }
 
+      if (path === "/admin/device-binding-reset" && request.method === "POST") {
+        return await handleDeviceBindingReset(request, env);
+      }
+
       if (path === "/payment-history" && request.method === "POST") {
         return await handlePaymentHistory(request, env);
       }
@@ -150,6 +170,21 @@ if (path === "/daily-bonus-status" && request.method === "POST") {
 
     } catch (error) {
       console.error("Worker error:", error);
+
+      if (error instanceof DeviceAdminError) {
+        return jsonResponse({
+          ok: false,
+          error: error.message
+        }, 403);
+      }
+      if (error instanceof DeviceBindingError) {
+        return jsonResponse({
+          ok: false,
+          code: "DEVICE_MISMATCH",
+          error: error.message,
+          message: error.message
+        }, 403);
+      }
 
       return jsonResponse({
         ok: false,
@@ -1141,6 +1176,47 @@ function getDatabase(env) {
   return env.RAPID_ADS_DB;
 }
 
+async function verifyDeviceBinding(db, telegramId, installationId) {
+  const validId = typeof installationId === "string" &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(installationId);
+
+  if (!validId) {
+    throw new DeviceBindingError();
+  }
+
+  await db.prepare(`
+    INSERT OR IGNORE INTO device_bindings
+      (telegram_id, installation_id, created_at, updated_at)
+    VALUES (?, ?, ?, ?)
+  `).bind(
+    telegramId,
+    installationId.toLowerCase(),
+    unixTime(),
+    unixTime()
+  ).run();
+
+  const accountBinding = await db.prepare(`
+    SELECT installation_id
+    FROM device_bindings
+    WHERE telegram_id = ?
+  `).bind(telegramId).first();
+
+  const installationBinding = await db.prepare(`
+    SELECT telegram_id
+    FROM device_bindings
+    WHERE installation_id = ?
+  `).bind(installationId.toLowerCase()).first();
+
+  if (
+    !accountBinding ||
+    accountBinding.installation_id !== installationId.toLowerCase() ||
+    !installationBinding ||
+    installationBinding.telegram_id !== telegramId
+  ) {
+    throw new DeviceBindingError();
+  }
+}
+
 async function authenticateRequest(request, env) {
   const body = await readJson(request);
 
@@ -1153,7 +1229,124 @@ async function authenticateRequest(request, env) {
     env.TELEGRAM_BOT_TOKEN
   );
 
+  await verifyDeviceBinding(
+    getDatabase(env),
+    user.id,
+    body.installation_id
+  );
+
   return { body, user };
+}
+
+async function requireExistingAdminDeviceBinding(db, adminId, installationId) {
+  const validId = typeof installationId === "string" &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(installationId);
+
+  if (!validId) {
+    throw new DeviceBindingError();
+  }
+
+  const normalizedId = installationId.toLowerCase();
+
+  const accountBinding = await db.prepare(`
+    SELECT installation_id
+    FROM device_bindings
+    WHERE telegram_id = ?
+  `).bind(adminId).first();
+
+  const installationBinding = await db.prepare(`
+    SELECT telegram_id
+    FROM device_bindings
+    WHERE installation_id = ?
+  `).bind(normalizedId).first();
+
+  if (
+    !accountBinding ||
+    accountBinding.installation_id !== normalizedId ||
+    !installationBinding ||
+    installationBinding.telegram_id !== adminId
+  ) {
+    throw new DeviceBindingError();
+  }
+}
+
+async function handleDeviceBindingReset(request, env) {
+  const body = await readJson(request);
+
+  if (!body || typeof body.initData !== "string") {
+    return jsonResponse({ ok: false, error: "Administrator Telegram session is required." }, 401);
+  }
+
+  let admin;
+  try {
+    admin = await verifyTelegramInitData(body.initData, env.TELEGRAM_BOT_TOKEN);
+  } catch {
+    return jsonResponse({ ok: false, error: "Administrator Telegram authentication failed or expired." }, 401);
+  }
+
+  const allowedAdmins = String(env.DEVICE_ADMIN_IDS || "")
+    .split(",")
+    .map(id => id.trim())
+    .filter(Boolean);
+
+  if (!allowedAdmins.includes(admin.id)) {
+    throw new DeviceAdminError();
+  }
+
+  const db = getDatabase(env);
+
+  // Require the administrator's own installation to be registered.
+  await requireExistingAdminDeviceBinding(
+    db,
+    admin.id,
+    body.installation_id
+  );
+
+  const targetId = String(body.target_telegram_id || "").trim();
+  const reason = typeof body.reason === "string" ? body.reason.trim() : "";
+
+  if (!/^[1-9]\d{0,19}$/.test(targetId) || !Number.isSafeInteger(Number(targetId)) || Number(targetId) <= 0) {
+    return jsonResponse({ ok: false, error: "A valid target Telegram ID is required." }, 400);
+  }
+
+  if (!reason || reason.length > 500) {
+    return jsonResponse({ ok: false, error: "A recovery reason is required (maximum 500 characters)." }, 400);
+  }
+
+  const now = unixTime();
+
+  // Audit and deletion execute together in one D1 transaction.
+  const results = await db.batch([
+    db.prepare(`
+      INSERT INTO device_binding_audit
+        (admin_telegram_id, target_telegram_id, previous_installation_id, reason, created_at)
+      SELECT ?, telegram_id, installation_id, ?, ?
+      FROM device_bindings
+      WHERE telegram_id = ?
+    `).bind(admin.id, reason, now, targetId),
+
+    db.prepare(`
+      DELETE FROM device_bindings
+      WHERE telegram_id = ?
+    `).bind(targetId)
+  ]);
+
+  const audited = Number(results?.[0]?.meta?.changes || 0);
+  const deleted = Number(results?.[1]?.meta?.changes || 0);
+
+  if (audited !== 1 || deleted !== 1) {
+    return jsonResponse({
+      ok: false,
+      error: "No device binding was found for that Telegram account. Nothing was reset."
+    }, 404);
+  }
+
+  return jsonResponse({
+    ok: true,
+    message: "Device binding reset successfully. The account can register a new installation on its next authenticated request.",
+    target_telegram_id: targetId,
+    audit_recorded: true
+  });
 }
 
 function validFaucetPayEmail(email) {
