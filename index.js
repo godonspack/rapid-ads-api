@@ -1451,7 +1451,8 @@ async function registerFaucetPayEmail(
   request,
   env,
   user,
-  email
+  email,
+  turnstileToken
 ) {
   if (!validFaucetPayEmail(email)) {
     throw new Error("Enter a valid FaucetPay email address.");
@@ -1508,6 +1509,18 @@ async function registerFaucetPayEmail(
   }
 
   const ipHash = await getIpHash(request, env);
+    const recentRegistrations =
+    await countRecentIpRegistrations(db, ipHash);
+
+    if (recentRegistrations >= 2) {
+    if (!turnstileToken) {
+      const error = new Error("Security verification required.");
+      error.code = "TURNSTILE_REQUIRED";
+      throw error;
+    }
+
+    await verifyTurnstileToken(turnstileToken, env);
+    }
 
   try {
     // D1 batch executes these statements transactionally.
@@ -1751,12 +1764,13 @@ async function handleFaucetPayEmail(request, env) {
     const db = getDatabase(env);
     await requireChannelAccess(db, env, user.id);
 
-    const result = await registerFaucetPayEmail(
+      const result = await registerFaucetPayEmail(
       db,
       request,
       env,
       user,
-      body.faucetpay_email
+      body.faucetpay_email,
+      body.turnstile_token
     );
 
     await finalizePendingReferralsForUser(
@@ -1769,10 +1783,11 @@ async function handleFaucetPayEmail(request, env) {
       ...result
     });
 
-  } catch (error) {
+    } catch (error) {
     return jsonResponse({
       ok: false,
-      error: error.message
+      error: error.message,
+      code: error.code || null
     }, 400);
   }
 }
