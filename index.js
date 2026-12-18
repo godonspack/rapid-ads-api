@@ -1446,6 +1446,48 @@ async function countRecentIpRegistrations(db, ipHash) {
   return Number(result?.total || 0);
 }
 
+async function acquireIpRegistrationLock(db, ipHash, telegramId) {
+  const now = unixTime();
+  const expiresAt = now + 300; // 5 minutes
+
+  const result = await db.prepare(`
+    INSERT INTO ip_registration_locks (
+      ip_hash,
+      telegram_id,
+      expires_at,
+      created_at
+    )
+    VALUES (?, ?, ?, ?)
+
+    ON CONFLICT(ip_hash) DO UPDATE SET
+      telegram_id = excluded.telegram_id,
+      expires_at = excluded.expires_at,
+      created_at = excluded.created_at
+
+    WHERE
+      ip_registration_locks.expires_at <= excluded.created_at
+      OR ip_registration_locks.telegram_id = excluded.telegram_id
+  `).bind(
+    ipHash,
+    telegramId,
+    expiresAt,
+    now
+  ).run();
+
+  return Number(result.meta?.changes || 0) === 1;
+}
+
+  async function releaseIpRegistrationLock(db, ipHash, telegramId) {
+  await db.prepare(`
+    DELETE FROM ip_registration_locks
+    WHERE ip_hash = ?
+      AND telegram_id = ?
+  `).bind(
+    ipHash,
+    telegramId
+  ).run();
+  }
+
 async function registerFaucetPayEmail(
   db,
   request,
