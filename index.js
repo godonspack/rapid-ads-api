@@ -1433,6 +1433,19 @@ function isConstraintError(error) {
     .includes("constraint");
 }
 
+async function countRecentIpRegistrations(db, ipHash) {
+  const cutoff = unixTime() - 86400;
+
+  const result = await db.prepare(`
+    SELECT COUNT(*) AS total
+    FROM ip_registrations
+    WHERE ip_hash = ?
+      AND created_at >= ?
+  `).bind(ipHash, cutoff).first();
+
+  return Number(result?.total || 0);
+}
+
 async function registerFaucetPayEmail(
   db,
   request,
