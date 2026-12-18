@@ -1093,6 +1093,49 @@ function bytesToHex(bytes) {
     .join("");
 }
 
+async function verifyTurnstileToken(token, env) {
+  if (
+    !token ||
+    typeof token !== "string" ||
+    token.length > 2048
+  ) {
+    throw new Error("Please complete the security verification.");
+  }
+
+  const secret = env.TURNSTILE_SECRET_KEY;
+
+  if (!secret) {
+    throw new Error("Turnstile is not configured.");
+  }
+
+  const formData = new FormData();
+  formData.append("secret", secret);
+  formData.append("response", token);
+
+  const response = await fetch(
+    "https://challenges.cloudflare.com/turnstile/v0/siteverify",
+    {
+      method: "POST",
+      body: formData
+    }
+  );
+
+  if (!response.ok) {
+    throw new Error("Security verification is temporarily unavailable.");
+  }
+
+  const result = await response.json();
+
+  if (
+    result.success !== true ||
+    result.hostname !== "divine-waterfall-8299.godwinjohn451.workers.dev" ||
+    result.action !== "rapid_ads_registration"
+  ) {
+    throw new Error("Security verification failed. Please try again.");
+  }
+
+  return true;
+}
 // ============================================================
 // TELEGRAM AUTHENTICATION
 // ============================================================
