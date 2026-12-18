@@ -1503,7 +1503,6 @@ async function registerFaucetPayEmail(
   const normalizedEmail = email.trim().toLowerCase();
   const now = unixTime();
 
-  // Recognize the duplicate-email error raised by the D1 triggers.
   function isFaucetPayEmailConflict(error) {
     const message = String(error?.message || error).toLowerCase();
 
@@ -1524,8 +1523,7 @@ async function registerFaucetPayEmail(
 
   const existingUser = await getRegisteredUser(db, user.id);
 
-  // Existing accounts can update their email.
-  // They do not need to claim another IP address.
+  // Existing accounts can update their email without an IP lock.
   if (existingUser) {
     try {
       await db.prepare(`
@@ -1551,23 +1549,40 @@ async function registerFaucetPayEmail(
   }
 
   const ipHash = await getIpHash(request, env);
-    const recentRegistrations =
-    await countRecentIpRegistrations(db, ipHash);
 
-    if (recentRegistrations >= 2) {
-    if (!turnstileToken) {
-      const error = new Error("Security verification required.");
-      error.code = "TURNSTILE_REQUIRED";
-      throw error;
-    }
+  // Acquire the IP lock BEFORE counting registrations.
+  const lockAcquired = await acquireIpRegistrationLock(
+    db,
+    ipHash,
+    user.id
+  );
 
-    await verifyTurnstileToken(turnstileToken, env);
-    }
+  if (!lockAcquired) {
+    const error = new Error(
+      "Another registration from this network is in progress. Please try again shortly."
+    );
+    error.code = "IP_REGISTRATION_BUSY";
+    throw error;
+  }
 
   try {
-    // D1 batch executes these statements transactionally.
-    // If either insertion violates a database constraint,
-    // the registration is rolled back.
+    const recentRegistrations =
+      await countRecentIpRegistrations(db, ipHash);
+
+    // The third and subsequent accounts require Turnstile.
+    if (recentRegistrations >= 2) {
+      if (!turnstileToken) {
+        const error = new Error(
+          "Security verification required."
+        );
+        error.code = "TURNSTILE_REQUIRED";
+        throw error;
+      }
+
+      await verifyTurnstileToken(turnstileToken, env);
+    }
+
+    // Create the user and IP registration transactionally.
     const results = await db.batch([
       db.prepare(`
         INSERT INTO users (
@@ -1605,6 +1620,8 @@ async function registerFaucetPayEmail(
       throw new Error("Registration could not be completed.");
     }
 
+    await releaseIpRegistrationLock(db, ipHash, user.id);
+
     return {
       registered: true,
       faucetpay_email: normalizedEmail,
@@ -1612,7 +1629,12 @@ async function registerFaucetPayEmail(
     };
 
   } catch (error) {
-    // Give duplicate FaucetPay email errors a clear message.
+    // Keep the lock when waiting for the same account to complete
+    // its Turnstile challenge. It expires automatically after 5 minutes.
+    if (error.code !== "TURNSTILE_REQUIRED") {
+      await releaseIpRegistrationLock(db, ipHash, user.id);
+    }
+
     if (isFaucetPayEmailConflict(error)) {
       throw new Error(
         "This FaucetPay email is already registered to another Telegram account."
@@ -1623,10 +1645,7 @@ async function registerFaucetPayEmail(
       throw error;
     }
 
-    // Shared public IP hashes are allowed. The IP hash remains stored
-    // for monitoring, but it is not an account-ownership restriction.
-
-    // A concurrent registration for this same Telegram account
+    // A concurrent registration for this Telegram account
     // may have completed first.
     const currentUser = await getRegisteredUser(db, user.id);
 
