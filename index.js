@@ -1112,13 +1112,27 @@ async function verifyTurnstileToken(token, env) {
   formData.append("secret", secret);
   formData.append("response", token);
 
-  const response = await fetch(
-    "https://challenges.cloudflare.com/turnstile/v0/siteverify",
-    {
-      method: "POST",
-      body: formData
-    }
-  );
+    const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 10000);
+
+  let response;
+
+  try {
+    response = await fetch(
+      "https://challenges.cloudflare.com/turnstile/v0/siteverify",
+      {
+        method: "POST",
+        body: formData,
+        signal: controller.signal
+      }
+    );
+  } catch (error) {
+    throw new Error(
+      "Security verification is temporarily unavailable. Please try again."
+    );
+  } finally {
+    clearTimeout(timeout);
+  }
 
   if (!response.ok) {
     throw new Error("Security verification is temporarily unavailable.");
