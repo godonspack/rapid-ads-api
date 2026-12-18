@@ -1138,7 +1138,15 @@ async function verifyTurnstileToken(token, env) {
     throw new Error("Security verification is temporarily unavailable.");
   }
 
-  const result = await response.json();
+  let result;
+
+try {
+  result = await response.json();
+} catch (error) {
+  throw new Error(
+    "Security verification is temporarily unavailable. Please try again."
+  );
+}
 
   if (
     result.success !== true ||
