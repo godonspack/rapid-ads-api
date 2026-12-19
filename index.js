@@ -5082,13 +5082,15 @@ async function handleDailyBonusChallenge(request, env) {
   }
 
   try {
-    await verifyTbcSignature(request, rawBody, env);
-  } catch (error) {
-    return jsonResponse({
-      ok: false,
-      error: "Request authentication failed."
-    }, 401);
-  }
+  await verifyTbcSignature(request, rawBody, env);
+} catch (error) {
+  console.error("TBC AUTHENTICATION ERROR:", error.message);
+
+  return jsonResponse({
+    ok: false,
+    error: "Request authentication failed."
+  }, 401);
+}
 
   let body;
 
