@@ -155,6 +155,10 @@ if (path === "/daily-bonus-status" && request.method === "POST") {
         return await handleDeviceBindingReset(request, env);
       }
 
+      if (path === "/admin/monetag-revenue-import" && request.method === "POST") {
+        return await handleMonetagRevenueImport(request, env);
+      }
+
       if (path === "/payment-history" && request.method === "POST") {
         return await handlePaymentHistory(request, env);
       }
@@ -1411,6 +1415,341 @@ async function handleDeviceBindingReset(request, env) {
     message: "Device binding reset successfully. The account can register a new installation on its next authenticated request.",
     target_telegram_id: targetId,
     audit_recorded: true
+  });
+}
+
+// ============================================================
+// ADMIN: MONETAG REVENUE CSV IMPORT
+// ============================================================
+
+function parseSemicolonCsv(input) {
+  const rows = [];
+  let row = [];
+  let field = "";
+  let quoted = false;
+
+  for (let i = 0; i < input.length; i++) {
+    const char = input[i];
+
+    if (quoted) {
+      if (char === '"') {
+        if (input[i + 1] === '"') {
+          field += '"';
+          i++;
+        } else {
+          quoted = false;
+        }
+      } else {
+        field += char;
+      }
+      continue;
+    }
+
+    if (char === '"' && field.length === 0) {
+      quoted = true;
+    } else if (char === ";") {
+      row.push(field.trim());
+      field = "";
+    } else if (char === "\n" || char === "\r") {
+      if (char === "\r" && input[i + 1] === "\n") i++;
+
+      row.push(field.trim());
+      field = "";
+
+      if (row.some(value => value !== "")) {
+        rows.push(row);
+      }
+
+      row = [];
+    } else {
+      field += char;
+    }
+  }
+
+  if (quoted) {
+    throw new Error("The CSV contains an unclosed quoted field.");
+  }
+
+  row.push(field.trim());
+
+  if (row.some(value => value !== "")) {
+    rows.push(row);
+  }
+
+  return rows;
+}
+
+function parseMonetagNumber(value, fieldName, allowCurrencySymbol = false) {
+  let normalized = String(value ?? "").trim();
+
+  if (allowCurrencySymbol) {
+    normalized = normalized.replace(/^\$/, "");
+  }
+
+  if (!/^\d+(?:\.\d+)?$/.test(normalized)) {
+    throw new Error(`Invalid ${fieldName} value: ${value}`);
+  }
+
+  const number = Number(normalized);
+
+  if (!Number.isFinite(number) || number < 0) {
+    throw new Error(`Invalid ${fieldName} value: ${value}`);
+  }
+
+  return number;
+}
+
+function isValidMonetagDate(value) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    return false;
+  }
+
+  const date = new Date(`${value}T00:00:00Z`);
+
+  return !Number.isNaN(date.getTime()) &&
+    date.toISOString().slice(0, 10) === value;
+}
+
+async function handleMonetagRevenueImport(request, env) {
+  const body = await readJson(request);
+
+  if (!body || typeof body.initData !== "string") {
+    return jsonResponse({
+      ok: false,
+      error: "Administrator Telegram session is required."
+    }, 401);
+  }
+
+  let admin;
+
+  try {
+    admin = await verifyTelegramInitData(
+      body.initData,
+      env.TELEGRAM_BOT_TOKEN
+    );
+  } catch {
+    return jsonResponse({
+      ok: false,
+      error: "Administrator Telegram authentication failed or expired."
+    }, 401);
+  }
+
+  const allowedAdmins = String(env.DEVICE_ADMIN_IDS || "")
+    .split(",")
+    .map(id => id.trim())
+    .filter(Boolean);
+
+  if (!allowedAdmins.includes(admin.id)) {
+    throw new DeviceAdminError();
+  }
+
+  const db = getDatabase(env);
+
+  await requireExistingAdminDeviceBinding(
+    db,
+    admin.id,
+    body.installation_id
+  );
+
+  if (typeof body.csv !== "string" || !body.csv.trim()) {
+    return jsonResponse({
+      ok: false,
+      error: "Monetag CSV content is required."
+    }, 400);
+  }
+
+  if (body.csv.length > 1024 * 1024) {
+    return jsonResponse({
+      ok: false,
+      error: "CSV file is too large. Maximum size is 1 MB."
+    }, 413);
+  }
+
+  let rows;
+
+  try {
+    rows = parseSemicolonCsv(
+      body.csv.replace(/^\uFEFF/, "")
+    );
+  } catch (error) {
+    return jsonResponse({
+      ok: false,
+      error: error.message
+    }, 400);
+  }
+
+  if (rows.length < 2) {
+    return jsonResponse({
+      ok: false,
+      error: "The CSV must contain a header and at least one data row."
+    }, 400);
+  }
+
+  const headers = rows[0].map(value =>
+    value.trim().toLowerCase()
+  );
+
+  const dateIndex = headers.indexOf("date");
+  const impressionsIndex = headers.indexOf("impressions");
+  const profitIndex = headers.indexOf("profit");
+  const cpmIndex = headers.indexOf("cpm");
+
+  if (
+    dateIndex === -1 ||
+    impressionsIndex === -1 ||
+    profitIndex === -1 ||
+    cpmIndex === -1
+  ) {
+    return jsonResponse({
+      ok: false,
+      error: "CSV headers must include Date, Impressions, Profit and CPM."
+    }, 400);
+  }
+
+  const dataRows = rows.slice(1);
+
+  if (dataRows.length > 500) {
+    return jsonResponse({
+      ok: false,
+      error: "Too many CSV rows. Maximum is 500 data rows per import."
+    }, 400);
+  }
+
+  const records = [];
+  let skippedSummaryRows = 0;
+
+  try {
+    for (let i = 0; i < dataRows.length; i++) {
+      const row = dataRows[i];
+
+      const date = String(row[dateIndex] ?? "").trim();
+
+      if (
+        !date ||
+        /^(total|summary)$/i.test(date)
+      ) {
+        skippedSummaryRows++;
+        continue;
+      }
+
+      if (
+        row.length <= Math.max(
+          dateIndex,
+          impressionsIndex,
+          profitIndex,
+          cpmIndex
+        )
+      ) {
+        throw new Error(`CSV row ${i + 2} is incomplete.`);
+      }
+
+      if (!isValidMonetagDate(date)) {
+        throw new Error(`Invalid date on CSV row ${i + 2}: ${date}`);
+      }
+
+      const impressions = parseMonetagNumber(
+        row[impressionsIndex],
+        "impressions"
+      );
+
+      if (!Number.isSafeInteger(impressions)) {
+        throw new Error(`Impressions must be a whole number on row ${i + 2}.`);
+      }
+
+      const profit = parseMonetagNumber(
+        row[profitIndex],
+        "profit",
+        true
+      );
+
+      const cpm = parseMonetagNumber(
+        row[cpmIndex],
+        "CPM"
+      );
+
+      records.push({
+        date,
+        impressions,
+        profit,
+        cpm
+      });
+    }
+  } catch (error) {
+    return jsonResponse({
+      ok: false,
+      error: error.message
+    }, 400);
+  }
+
+  if (records.length === 0) {
+    return jsonResponse({
+      ok: false,
+      error: "No valid daily revenue records were found."
+    }, 400);
+  }
+
+  // Reject duplicate dates within one CSV to avoid ambiguous imports.
+  const dates = records.map(record => record.date);
+
+  if (new Set(dates).size !== dates.length) {
+    return jsonResponse({
+      ok: false,
+      error: "The CSV contains duplicate dates. Please check the export."
+    }, 400);
+  }
+
+  const now = unixTime();
+
+  const statements = records.map(record =>
+    db.prepare(`
+      INSERT INTO monetag_revenue_daily
+        (report_date, currency, impressions, profit, cpm, imported_at)
+      VALUES (?, 'USD', ?, ?, ?, ?)
+      ON CONFLICT(report_date, currency) DO UPDATE SET
+        impressions = excluded.impressions,
+        profit = excluded.profit,
+        cpm = excluded.cpm,
+        imported_at = excluded.imported_at
+    `).bind(
+      record.date,
+      record.impressions,
+      record.profit,
+      record.cpm,
+      now
+    )
+  );
+
+  try {
+    await db.batch(statements);
+  } catch {
+    return jsonResponse({
+      ok: false,
+      error: "The revenue import could not be saved. Please try again."
+    }, 500);
+  }
+
+  const totalImpressions = records.reduce(
+    (sum, record) => sum + record.impressions,
+    0
+  );
+
+  const totalProfit = records.reduce(
+    (sum, record) => sum + record.profit,
+    0
+  );
+
+  const sortedDates = dates.slice().sort();
+
+  return jsonResponse({
+    ok: true,
+    message: "Monetag revenue CSV imported successfully.",
+    currency: "USD",
+    imported_records: records.length,
+    skipped_summary_rows: skippedSummaryRows,
+    first_report_date: sortedDates[0],
+    last_report_date: sortedDates[sortedDates.length - 1],
+    total_impressions: totalImpressions,
+    total_profit: Number(totalProfit.toFixed(8))
   });
 }
 
