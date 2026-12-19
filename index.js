@@ -159,6 +159,10 @@ if (path === "/daily-bonus-status" && request.method === "POST") {
         return await handleMonetagRevenueImport(request, env);
       }
 
+      if (path === "/admin/dashboard" && request.method === "POST") {
+        return await handleAdminDashboard(request, env);
+      }
+
       if (path === "/payment-history" && request.method === "POST") {
         return await handlePaymentHistory(request, env);
       }
@@ -1751,6 +1755,367 @@ async function handleMonetagRevenueImport(request, env) {
     total_impressions: totalImpressions,
     total_profit: Number(totalProfit.toFixed(8))
   });
+}
+
+// ============================================================
+// ADMIN: READ-ONLY DASHBOARD
+// ============================================================
+
+async function handleAdminDashboard(request, env) {
+  const body = await readJson(request);
+
+  if (!body || typeof body.initData !== "string") {
+    return jsonResponse({
+      ok: false,
+      error: "Administrator Telegram session is required."
+    }, 401);
+  }
+
+  let admin;
+
+  try {
+    admin = await verifyTelegramInitData(
+      body.initData,
+      env.TELEGRAM_BOT_TOKEN
+    );
+  } catch {
+    return jsonResponse({
+      ok: false,
+      error: "Administrator Telegram authentication failed or expired."
+    }, 401);
+  }
+
+  const allowedAdmins = String(env.DEVICE_ADMIN_IDS || "")
+    .split(",")
+    .map(id => id.trim())
+    .filter(Boolean);
+
+  if (!allowedAdmins.includes(admin.id)) {
+    throw new DeviceAdminError();
+  }
+
+  const db = getDatabase(env);
+
+  await requireExistingAdminDeviceBinding(
+    db,
+    admin.id,
+    body.installation_id
+  );
+
+  try {
+    const now = unixTime();
+    const today = new Date().toISOString().slice(0, 10);
+    const month = today.slice(0, 7);
+    const sevenDaysAgo = now - (7 * 86400);
+    const monthStart = Math.floor(
+      Date.parse(`${month}-01T00:00:00Z`) / 1000
+    );
+
+    const [
+      users,
+      registrations,
+      security,
+      monetagSessions,
+      paymentStatuses,
+      monetagPayouts,
+      tbcPayouts,
+      referralPayouts,
+      revenueSummary,
+      revenueMonthly,
+      payoutMonthly,
+      payoutDaily,
+      referralStats
+    ] = await Promise.all([
+
+      // User totals and registration coverage.
+      db.prepare(`
+        SELECT
+          COUNT(*) AS total_users,
+          SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END)
+            AS registrations_today,
+          SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END)
+            AS registrations_last_7_days,
+          SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END)
+            AS registrations_this_month
+        FROM users
+      `).bind(
+        Math.floor(Date.parse(`${today}T00:00:00Z`) / 1000),
+        sevenDaysAgo,
+        monthStart
+      ).first(),
+
+      // Daily registration trend.
+      db.prepare(`
+        SELECT
+          date(created_at, 'unixepoch') AS day,
+          COUNT(*) AS registrations
+        FROM users
+        WHERE created_at >= ?
+        GROUP BY day
+        ORDER BY day
+      `).bind(sevenDaysAgo).all(),
+
+      // Security and device monitoring.
+      db.prepare(`
+        SELECT
+          (SELECT COUNT(*) FROM device_bindings)
+            AS active_device_bindings,
+          (SELECT COUNT(*) FROM device_binding_audit)
+            AS device_binding_audit_events,
+          (SELECT COUNT(*) FROM ip_registrations)
+            AS recorded_ip_registrations,
+          (SELECT COUNT(DISTINCT ip_hash) FROM ip_registrations)
+            AS distinct_ip_hashes,
+          (SELECT COUNT(*) FROM ip_registration_locks
+            WHERE expires_at > ?) AS active_ip_locks
+      `).bind(now).first(),
+
+      // Monetag session status totals.
+      db.prepare(`
+        SELECT
+          status,
+          COUNT(*) AS session_count,
+          SUM(reward_units) AS reward_units
+        FROM monetag_sessions
+        GROUP BY status
+        ORDER BY status
+      `).all(),
+
+      // All payment records, grouped by status.
+      db.prepare(`
+        SELECT
+          status,
+          currency,
+          COUNT(*) AS payment_count,
+          SUM(amount_units) AS amount_units
+        FROM payments
+        GROUP BY status, currency
+        ORDER BY status, currency
+      `).all(),
+
+      // Monetag payouts only.
+      db.prepare(`
+        SELECT
+          p.status,
+          p.currency,
+          COUNT(*) AS payment_count,
+          SUM(p.amount_units) AS amount_units
+        FROM payments p
+        INNER JOIN monetag_sessions m
+          ON m.id = p.session_id
+        GROUP BY p.status, p.currency
+        ORDER BY p.status, p.currency
+      `).all(),
+
+      // TBCAds Daily Bonus payouts.
+      // These are already included in payments.
+      db.prepare(`
+        SELECT
+          status,
+          currency,
+          COUNT(*) AS claim_count,
+          SUM(amount_units) AS amount_units
+        FROM tbc_daily_claims
+        GROUP BY status, currency
+        ORDER BY status, currency
+      `).all(),
+
+      // Referral payouts are separate from payments.
+      db.prepare(`
+        SELECT
+          status,
+          currency,
+          COUNT(*) AS reward_count,
+          SUM(amount_units) AS amount_units
+        FROM referral_rewards
+        GROUP BY status, currency
+        ORDER BY status, currency
+      `).all(),
+
+      // Monetag advertising revenue from imported CSV data.
+      db.prepare(`
+        SELECT
+          currency,
+          COUNT(*) AS reporting_days,
+          SUM(impressions) AS impressions,
+          SUM(profit) AS revenue,
+          MIN(report_date) AS first_report_date,
+          MAX(report_date) AS last_report_date,
+          MAX(imported_at) AS last_imported_at
+        FROM monetag_revenue_daily
+        GROUP BY currency
+      `).all(),
+
+      // Monthly Monetag revenue.
+      db.prepare(`
+        SELECT
+          substr(report_date, 1, 7) AS month,
+          currency,
+          SUM(impressions) AS impressions,
+          SUM(profit) AS revenue
+        FROM monetag_revenue_daily
+        GROUP BY month, currency
+        ORDER BY month
+      `).all(),
+
+      // Monthly paid payments plus separate referral rewards.
+      // TBC claims are not added again.
+      db.prepare(`
+        SELECT
+          month,
+          currency,
+          SUM(payment_count) AS payment_count,
+          SUM(amount_units) AS amount_units
+        FROM (
+          SELECT
+            strftime('%Y-%m', created_at, 'unixepoch') AS month,
+            currency,
+            COUNT(*) AS payment_count,
+            SUM(amount_units) AS amount_units
+          FROM payments
+          WHERE status = 'PAID'
+          GROUP BY month, currency
+
+          UNION ALL
+
+          SELECT
+            strftime('%Y-%m', created_at, 'unixepoch') AS month,
+            currency,
+            COUNT(*) AS payment_count,
+            SUM(amount_units) AS amount_units
+          FROM referral_rewards
+          WHERE status = 'PAID'
+          GROUP BY month, currency
+        )
+        GROUP BY month, currency
+        ORDER BY month
+      `).all(),
+
+      // Daily paid payouts, with TBC and Monetag categories.
+      db.prepare(`
+        SELECT
+          date(p.created_at, 'unixepoch') AS day,
+          p.currency,
+          CASE
+            WHEN EXISTS (
+              SELECT 1
+              FROM tbc_daily_claims t
+              WHERE t.payment_id = p.id
+            ) THEN 'TBCADS'
+            ELSE 'MONETAG'
+          END AS category,
+          COUNT(*) AS payment_count,
+          SUM(p.amount_units) AS amount_units
+        FROM payments p
+        WHERE p.status = 'PAID'
+        GROUP BY day, p.currency, category
+
+        UNION ALL
+
+        SELECT
+          date(created_at, 'unixepoch') AS day,
+          currency,
+          'REFERRAL' AS category,
+          COUNT(*) AS payment_count,
+          SUM(amount_units) AS amount_units
+        FROM referral_rewards
+        WHERE status = 'PAID'
+        GROUP BY day, currency
+        ORDER BY day
+      `).all(),
+
+      // Referral activity.
+      db.prepare(`
+        SELECT
+          (SELECT COUNT(*) FROM referrals)
+            AS total_referrals,
+          (SELECT COUNT(*) FROM referrals
+            WHERE status = 'QUALIFIED')
+            AS qualified_referrals,
+          (SELECT COUNT(*) FROM referral_ad_completions)
+            AS verified_ad_completions,
+          (SELECT COUNT(*) FROM referral_rewards)
+            AS total_referral_rewards
+      `).first()
+    ]);
+
+    const paidPaymentTotals = await db.prepare(`
+      SELECT
+        currency,
+        COUNT(*) AS payment_count,
+        SUM(amount_units) AS amount_units
+      FROM payments
+      WHERE status = 'PAID'
+      GROUP BY currency
+    `).all();
+
+    const paidReferralTotals = await db.prepare(`
+      SELECT
+        currency,
+        COUNT(*) AS reward_count,
+        SUM(amount_units) AS amount_units
+      FROM referral_rewards
+      WHERE status = 'PAID'
+      GROUP BY currency
+    `).all();
+
+    return jsonResponse({
+      ok: true,
+      dashboard: {
+        generated_at: now,
+        timezone: "UTC",
+
+        users: users || {},
+        registration_trend: registrations.results || [],
+
+        security: security || {},
+
+        monetag: {
+          sessions: monetagSessions.results || [],
+          payouts: monetagPayouts.results || [],
+          revenue: revenueSummary.results || [],
+          monthly_revenue: revenueMonthly.results || []
+        },
+
+        payments: {
+          all_statuses: paymentStatuses.results || [],
+          paid_totals: paidPaymentTotals.results || []
+        },
+
+        tbcads: {
+          payouts: tbcPayouts.results || [],
+          note: "TBCAds payouts are included in payments totals."
+        },
+
+        referrals: {
+          statistics: referralStats || {},
+          payouts: referralPayouts.results || [],
+          paid_totals: paidReferralTotals.results || []
+        },
+
+        finance: {
+          monthly_payouts: payoutMonthly.results || [],
+          daily_payouts: payoutDaily.results || [],
+          operating_expenses: {
+            tracked: false,
+            amount: null
+          },
+          net_profit: {
+            available: false,
+            reason: "Operating expenses have not yet been recorded."
+          }
+        }
+      }
+    });
+
+  } catch (error) {
+    console.error("Admin dashboard error:", error);
+
+    return jsonResponse({
+      ok: false,
+      error: "Unable to load administrator dashboard data."
+    }, 500);
+  }
 }
 
 function validFaucetPayEmail(email) {
