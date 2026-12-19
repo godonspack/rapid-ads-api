@@ -913,14 +913,14 @@ async function recordReferralAdCompletion(
   const completionCount =
     Number(totals?.completion_count || 0);
 
-  // Three verified completions are required.
-  if (completionCount < 3) {
+  // Five verified completions are required.
+  if (completionCount < 5) {
     return {
       counted,
       qualified: false,
       reward_created: false,
       completion_count: completionCount,
-      required_completions: 3
+      required_completions: 5
     };
   }
 
@@ -962,7 +962,7 @@ async function recordReferralAdCompletion(
           SELECT COUNT(*)
           FROM referral_ad_completions
           WHERE referral_id = ?
-        ) >= 3
+        ) >= 5
     `).bind(
       now,
       referral.id,
@@ -1044,7 +1044,7 @@ async function recordReferralAdCompletion(
     qualified: true,
     reward_created: rewardCreated,
     completion_count: completionCount,
-    required_completions: 3,
+    required_completions: 5,
     reward_amount_units: rewardUnits,
     reward_currency: "USDT",
     reward_status: payoutResult?.status || "PENDING",
@@ -2552,6 +2552,28 @@ async function handleChannelMembership(request, env) {
 }
 
 async function hasUnresolvedPayment(db, telegramId) {
+  // Any uncertain FaucetPay attempt is automatically closed after 30 seconds.
+  // The original payout is never retried; a new claim creates a new attempt.
+  const now = unixTime();
+  const cutoff = now - 30;
+
+  await db.batch([
+    db.prepare(`
+      UPDATE payments
+      SET status = 'FAILED', updated_at = ?
+      WHERE telegram_id = ?
+        AND status = 'UNKNOWN'
+        AND updated_at <= ?
+    `).bind(now, telegramId, cutoff),
+    db.prepare(`
+      UPDATE tbc_daily_claims
+      SET status = 'FAILED', updated_at = ?
+      WHERE telegram_id = ?
+        AND status = 'UNKNOWN'
+        AND updated_at <= ?
+    `).bind(now, telegramId, cutoff)
+  ]);
+
   return await db.prepare(`
     SELECT id
     FROM payments
@@ -4182,7 +4204,7 @@ async function handleReferralDashboard(request, env) {
 
       reward_per_qualified_referral: "0.001",
       currency: "USDT",
-      required_completions: 3,
+      required_completions: 5,
 
       summary: {
         total_referrals:
@@ -4204,11 +4226,11 @@ async function handleReferralDashboard(request, env) {
           : null,
 
         completion_count: Math.min(
-          3,
+          5,
           Number(row.completion_count || 0)
         ),
 
-        required_completions: 3,
+        required_completions: 5,
 
         reward: row.amount_units == null
           ? null
@@ -5011,7 +5033,7 @@ async function handleDailyBonusAccess(request, env) {
     const claimDay = utcDateKey();
 
     const existingClaim = await db.prepare(`
-      SELECT id
+      SELECT id, status
       FROM tbc_daily_claims
       WHERE telegram_id = ?
         AND claim_day = ?
@@ -5118,14 +5140,14 @@ async function handleDailyBonusChallenge(request, env) {
     const claimDay = utcDateKey();
 
     const existingClaim = await db.prepare(`
-      SELECT id
+      SELECT id, status
       FROM tbc_daily_claims
       WHERE telegram_id = ?
         AND claim_day = ?
       LIMIT 1
     `).bind(telegramId, claimDay).first();
 
-    if (existingClaim) {
+    if (existingClaim && String(existingClaim.status).toUpperCase() !== "FAILED") {
       return jsonResponse({
         ok: false,
         error: "Today's Daily Bonus has already been claimed."
@@ -5303,7 +5325,15 @@ async function handleDailyBonusClaim(request, env) {
             AND telegram_id = ?
             AND consumed_at = ?
         )
-        ON CONFLICT(telegram_id, claim_day) DO NOTHING
+        ON CONFLICT(telegram_id, claim_day) DO UPDATE SET
+          id = excluded.id,
+          payment_id = excluded.payment_id,
+          faucetpay_email = excluded.faucetpay_email,
+          amount_units = excluded.amount_units,
+          currency = excluded.currency,
+          status = 'PROCESSING',
+          updated_at = excluded.updated_at
+        WHERE tbc_daily_claims.status = 'FAILED'
       `).bind(
         claimId,
         telegramId,
@@ -5530,7 +5560,7 @@ async function handleDailyBonusStatus(request, env) {
       LIMIT 1
     `).bind(user.id, claimDay).first();
 
-    if (existingClaim) {
+    if (existingClaim && String(existingClaim.status).toUpperCase() !== "FAILED") {
       return jsonResponse({
         ok: true,
         eligible: false,
