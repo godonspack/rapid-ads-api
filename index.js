@@ -2059,6 +2059,33 @@ async function handleAdminDashboard(request, env) {
       GROUP BY currency
     `).all();
 
+    const combinedPaidTotals = new Map();
+
+for (const row of paidPaymentTotals.results || []) {
+  const currency = row.currency || "UNKNOWN";
+
+  combinedPaidTotals.set(currency, {
+    currency,
+    transaction_count: Number(row.payment_count || 0),
+    amount_units: Number(row.amount_units || 0)
+  });
+}
+
+for (const row of paidReferralTotals.results || []) {
+  const currency = row.currency || "UNKNOWN";
+
+  const existing = combinedPaidTotals.get(currency) || {
+    currency,
+    transaction_count: 0,
+    amount_units: 0
+  };
+
+  existing.transaction_count += Number(row.reward_count || 0);
+  existing.amount_units += Number(row.amount_units || 0);
+
+  combinedPaidTotals.set(currency, existing);
+}
+
     return jsonResponse({
       ok: true,
       dashboard: {
@@ -2095,6 +2122,7 @@ async function handleAdminDashboard(request, env) {
 
         finance: {
           monthly_payouts: payoutMonthly.results || [],
+          combined_paid_totals: Array.from(combinedPaidTotals.values()),
           daily_payouts: payoutDaily.results || [],
           operating_expenses: {
             tracked: false,
