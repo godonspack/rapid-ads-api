@@ -52,6 +52,139 @@ class DeviceBindingError extends Error {
   }
 }
 
+class IpAccessDeniedError extends Error {
+  constructor(reason) {
+    super(reason || "Access is unavailable from VPN, proxy, or hosting connections.");
+    this.name = "IpAccessDeniedError";
+  }
+}
+
+class IpVerificationUnavailableError extends Error {
+  constructor() {
+    super("Rapid Ads security verification is temporarily unavailable. Please try again shortly.");
+    this.name = "IpVerificationUnavailableError";
+  }
+}
+
+// ============================================================
+// ADSLAB IP THREAT CHECK
+// ============================================================
+
+const ADSLAB_CACHE_TTL_SECONDS = 6 * 60 * 60;
+
+function getTrustedClientIp(request) {
+  // Cloudflare overwrites this header at its edge. Never accept an IP
+  // address supplied in the request body or query string.
+  return String(request.headers.get("CF-Connecting-IP") || "").trim();
+}
+
+function makeIpCacheKey(request, ip) {
+  const cacheUrl = new URL(request.url);
+  cacheUrl.pathname = `/__rapid_ads_internal_ip_cache/${encodeURIComponent(ip)}`;
+  cacheUrl.search = "";
+  return new Request(cacheUrl.toString(), { method: "GET" });
+}
+
+async function checkAdsLabIp(request, env) {
+  const ip = getTrustedClientIp(request);
+  const apiKey = env.ADSLAB_API_KEY;
+
+  if (!ip || ip.length > 100 || !apiKey) {
+    throw new IpVerificationUnavailableError();
+  }
+
+  const cacheKey = makeIpCacheKey(request, ip);
+  try {
+    const cached = await caches.default.match(cacheKey);
+    if (cached) {
+      const verdict = await cached.json();
+      if (verdict && verdict.allowed === false) {
+        throw new IpAccessDeniedError(verdict.reason);
+      }
+      if (verdict && verdict.allowed === true) return;
+    }
+  } catch (error) {
+    if (error instanceof IpAccessDeniedError) throw error;
+    // Cache failures must not disable the live security check.
+  }
+
+  const endpoint = new URL("https://adslab.me/api/v1/anti-proxy/check");
+  endpoint.searchParams.set("key", apiKey);
+  endpoint.searchParams.set("ip", ip);
+
+  let response;
+  try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 7000);
+    try {
+      response = await fetch(endpoint.toString(), {
+        method: "GET",
+        headers: { "Accept": "application/json" },
+        signal: controller.signal
+      });
+    } finally {
+      clearTimeout(timeout);
+    }
+  } catch (error) {
+    console.error("AdsLab request failed:", error?.name || "network error");
+    throw new IpVerificationUnavailableError();
+  }
+
+  if (!response.ok) {
+    console.error("AdsLab returned HTTP status:", response.status);
+    throw new IpVerificationUnavailableError();
+  }
+
+  let data;
+  try {
+    data = await response.json();
+  } catch {
+    throw new IpVerificationUnavailableError();
+  }
+
+  if (!data || data.status !== "success" || data.query !== ip) {
+    console.error("AdsLab returned an invalid or unsuccessful response.");
+    throw new IpVerificationUnavailableError();
+  }
+
+  // AdsLab's documented response exposes proxy and hosting booleans.
+  // Its product description includes VPN and bot detection; proxy=true
+  // is treated as the provider's combined proxy/VPN classification.
+  const isBlocked = data.proxy === true || data.hosting === true || data.bot === true;
+  const reason = data.proxy === true
+    ? "Your connection has been identified as a VPN or proxy. Please disable it and try again."
+    : data.hosting === true
+      ? "Access from hosting or datacenter connections is not permitted. Please use a regular mobile or residential connection."
+      : "Your connection has been flagged by Rapid Ads security.";
+
+  const verdict = { allowed: !isBlocked, reason: isBlocked ? reason : null };
+  try {
+    await caches.default.put(
+      cacheKey,
+      new Response(JSON.stringify(verdict), {
+        headers: {
+          "Content-Type": "application/json",
+          "Cache-Control": `public, max-age=${ADSLAB_CACHE_TTL_SECONDS}`
+        }
+      })
+    );
+  } catch (error) {
+    console.warn("AdsLab verdict cache write failed:", error?.message || "unknown error");
+  }
+
+  if (isBlocked) throw new IpAccessDeniedError(reason);
+}
+
+function isAdsLabExemptRoute(path) {
+  // Public health checks and trusted server-to-server callbacks must not
+  // be evaluated using the provider's or bot server's IP address.
+  return path === "/" ||
+    path === "/health" ||
+    path === "/monetag-postback" ||
+    path === "/litebits-callback" ||
+    path === "/referral-connectivity-test";
+}
+
 
 // ============================================================
 // MAIN WORKER
@@ -68,6 +201,10 @@ export default {
           status: 204,
           headers: corsHeaders()
         });
+      }
+
+      if (!isAdsLabExemptRoute(path)) {
+        await checkAdsLabIp(request, env);
       }
 
       if (path === "/health" && request.method === "GET") {
@@ -192,6 +329,20 @@ if (path === "/daily-bonus-status" && request.method === "POST") {
           error: error.message,
           message: error.message
         }, 403);
+      }
+      if (error instanceof IpAccessDeniedError) {
+        return jsonResponse({
+          ok: false,
+          code: "IP_ACCESS_RESTRICTED",
+          error: error.message
+        }, 403);
+      }
+      if (error instanceof IpVerificationUnavailableError) {
+        return jsonResponse({
+          ok: false,
+          code: "IP_VERIFICATION_UNAVAILABLE",
+          error: error.message
+        }, 503);
       }
 
       return jsonResponse({
