@@ -1268,24 +1268,15 @@ async function verifyDeviceBinding(db, telegramId, installationId) {
     unixTime()
   ).run();
 
-  const accountBinding = await db.prepare(`
-    SELECT installation_id
-    FROM device_bindings
-    WHERE telegram_id = ?
-  `).bind(telegramId).first();
-
+  // One Telegram account may own multiple installation IDs, but each
+  // installation ID remains globally bound to only one Telegram account.
   const installationBinding = await db.prepare(`
     SELECT telegram_id
     FROM device_bindings
     WHERE installation_id = ?
   `).bind(installationId.toLowerCase()).first();
 
-  if (
-    !accountBinding ||
-    accountBinding.installation_id !== installationId.toLowerCase() ||
-    !installationBinding ||
-    installationBinding.telegram_id !== telegramId
-  ) {
+  if (!installationBinding || installationBinding.telegram_id !== telegramId) {
     throw new DeviceBindingError();
   }
 }
@@ -1321,24 +1312,13 @@ async function requireExistingAdminDeviceBinding(db, adminId, installationId) {
 
   const normalizedId = installationId.toLowerCase();
 
-  const accountBinding = await db.prepare(`
-    SELECT installation_id
-    FROM device_bindings
-    WHERE telegram_id = ?
-  `).bind(adminId).first();
-
   const installationBinding = await db.prepare(`
     SELECT telegram_id
     FROM device_bindings
     WHERE installation_id = ?
   `).bind(normalizedId).first();
 
-  if (
-    !accountBinding ||
-    accountBinding.installation_id !== normalizedId ||
-    !installationBinding ||
-    installationBinding.telegram_id !== adminId
-  ) {
+  if (!installationBinding || installationBinding.telegram_id !== adminId) {
     throw new DeviceBindingError();
   }
 }
@@ -1407,17 +1387,19 @@ async function handleDeviceBindingReset(request, env) {
   const audited = Number(results?.[0]?.meta?.changes || 0);
   const deleted = Number(results?.[1]?.meta?.changes || 0);
 
-  if (audited !== 1 || deleted !== 1) {
+  if (deleted === 0 || audited !== deleted) {
     return jsonResponse({
       ok: false,
-      error: "No device binding was found for that Telegram account. Nothing was reset."
+      error: "No device binding was found for that Telegram account, or the audit count did not match."
     }, 404);
   }
 
   return jsonResponse({
     ok: true,
-    message: "Device binding reset successfully. The account can register a new installation on its next authenticated request.",
+    message: "Device bindings reset successfully. The account can register installations again on its next authenticated request.",
     target_telegram_id: targetId,
+    installations_reset: deleted,
+    audit_records_created: audited,
     audit_recorded: true
   });
 }
@@ -5082,15 +5064,13 @@ async function handleDailyBonusChallenge(request, env) {
   }
 
   try {
-  await verifyTbcSignature(request, rawBody, env);
-} catch (error) {
-  console.error("TBC AUTHENTICATION ERROR:", error.message);
-
-  return jsonResponse({
-    ok: false,
-    error: "Request authentication failed."
-  }, 401);
-}
+    await verifyTbcSignature(request, rawBody, env);
+  } catch (error) {
+    return jsonResponse({
+      ok: false,
+      error: "Request authentication failed."
+    }, 401);
+  }
 
   let body;
 
