@@ -182,7 +182,13 @@ function isAdsLabExemptRoute(path) {
     path === "/health" ||
     path === "/monetag-postback" ||
     path === "/litebits-callback" ||
-    path === "/referral-connectivity-test";
+    path === "/referral-connectivity-test" ||
+    // TBC bot server-to-server requests are authenticated inside each
+    // handler with the timestamped TBC_SHARED_SECRET HMAC signature.
+    // Do not classify the bot server's hosting IP as an end-user IP.
+    path === "/daily-bonus-access" ||
+    path === "/daily-bonus-challenge" ||
+    path === "/daily-bonus-claim";
 }
 
 
