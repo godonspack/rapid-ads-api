@@ -2234,7 +2234,7 @@ const TASQO_USDT_UNITS_PER_USD = 100000000;
 const TASQO_SIGNED_FIELDS = [
   "transaction_id", "event", "user_id", "task_id", "order_id",
   "offer_name", "payout", "amount", "currency", "ts", "ref_transaction_id",
-  "ip", "country", "reversible_until"
+  "ip", "country", "reversible_until", "reason"
 ];
 
 function tasqoRfc3986(value) {
