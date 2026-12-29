@@ -5,6 +5,7 @@
 
 const CONFIG = {
   APP_NAME: "Rapid Ads",
+  OFFERWALL_PUBLIC_KEY: "f22a832ea389c282f745d97694415f74",
 
   MONETAG_ZONE_ID: "12109194",
 
@@ -1970,7 +1971,7 @@ async function handleOfferwallLink(request, env) {
       }, 403);
     }
 
-    const publicKey = String(env.OFFERWALL_PUBLIC_KEY || "").trim();
+    const publicKey = String(env.OFFERWALL_PUBLIC_KEY || CONFIG.OFFERWALL_PUBLIC_KEY || "").trim();
     const secret = String(env.OFFERWALL_SECRET || "");
     if (!/^[a-f0-9]{32}$/i.test(publicKey) || !secret) {
       console.error("Offerwall configuration is incomplete.");
