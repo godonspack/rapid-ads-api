@@ -2244,11 +2244,20 @@ function tasqoRfc3986(value) {
 }
 
 function tasqoCanonical(params) {
+  // Tasqo signs only fields actually present in the request. Optional fields
+  // that are absent must be omitted; fields explicitly sent as empty stay in.
   return TASQO_SIGNED_FIELDS
-    .slice()
+    .filter(name => Object.prototype.hasOwnProperty.call(params, name))
     .sort()
-    .map(name => `${name}=${tasqoRfc3986(params[name] ?? "")}`)
+    .map(name => `${tasqoRfc3986(name)}=${tasqoRfc3986(params[name])}`)
     .join("&");
+}
+
+function tasqoReversibleUntil(raw) {
+  if (typeof raw !== "string" || raw === "") return null;
+  const millis = Date.parse(raw);
+  if (!Number.isFinite(millis)) return null;
+  return Math.floor(millis / 1000);
 }
 
 function tasqoSafeAmount(raw) {
@@ -2313,18 +2322,26 @@ async function handleTasqoPostback(request, env) {
   try {
     const url = new URL(request.url);
     const params = {};
+    // GET is the configured Tasqo method. Preserve absent vs explicitly-empty
+    // optional values because that distinction is part of Tasqo's signature.
     for (const key of TASQO_SIGNED_FIELDS) {
       const values = url.searchParams.getAll(key);
       if (values.length > 1) return new Response("DUPLICATE PARAMETER", { status: 400 });
-      params[key] = values.length ? values[0] : "";
+      if (values.length === 1) params[key] = values[0];
     }
     const signatureValues = url.searchParams.getAll("sig");
     const secret = String(env.TASQO_SECRET || "");
     if (!secret) return new Response("NOT CONFIGURED", { status: 503 });
-    if (signatureValues.length !== 1 || !/^[a-f0-9]{64}$/.test(signatureValues[0]) ||
+
+    const required = [
+      "transaction_id", "event", "user_id", "task_id", "order_id",
+      "offer_name", "payout", "amount", "currency", "ts"
+    ];
+    if (required.some(name => !Object.prototype.hasOwnProperty.call(params, name)) ||
+        signatureValues.length !== 1 || !/^[a-f0-9]{64}$/.test(signatureValues[0]) ||
         !/^[A-Za-z0-9_-]{8,128}$/.test(params.transaction_id) ||
         !["approved", "reversed", "revision_requested", "rejected", "stage_available", "test"].includes(params.event) ||
-        !/^[1-9]\d{0,19}$/.test(params.user_id) ||
+        (params.event === "test" ? params.user_id !== "test-user" : !/^[1-9]\d{0,19}$/.test(params.user_id)) ||
         !/^(0|[1-9]\d{0,11})$/.test(params.amount) ||
         !/^(0|[1-9]\d{0,8})(?:\.\d{1,6})?$/.test(params.payout) ||
         !/^\d{10}$/.test(params.ts)) {
@@ -2334,18 +2351,23 @@ async function handleTasqoPostback(request, env) {
       new TextEncoder().encode(secret), tasqoCanonical(params)
     ));
     if (!timingSafeEqual(expected, signatureValues[0])) return new Response("FORBIDDEN", { status: 403 });
+
     const now = unixTime();
     const eventTime = Number(params.ts);
     if (!Number.isSafeInteger(eventTime) || Math.abs(now - eventTime) > 86400) {
       return new Response("STALE CALLBACK", { status: 400 });
     }
+    // Tasqo's cabinet test is signed and must be acknowledged, but never
+    // creates a callback, conversion, or user reward.
     if (params.event === "test") return new Response("OK", { status: 200 });
     if (["revision_requested", "rejected", "stage_available"].includes(params.event)) {
       return new Response("OK", { status: 200 });
     }
+
     const amountPoints = tasqoSafeAmount(params.amount);
     const payoutUsdMicros = tasqoPayoutMicros(params.payout);
     if (amountPoints === null || payoutUsdMicros === null) return new Response("INVALID AMOUNT", { status: 400 });
+    if (params.event === "approved" && amountPoints <= 0) return new Response("INVALID AMOUNT", { status: 400 });
     const db = getDatabase(env);
     const tx = params.transaction_id;
     if (params.event === "approved") {
@@ -2358,7 +2380,7 @@ async function handleTasqoPostback(request, env) {
         INSERT OR IGNORE INTO tasqo_callbacks
           (transaction_id,event,ref_transaction_id,user_id,task_id,order_id,offer_name,payout_usd_micros,amount_points,currency,ts,created_at)
         VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
-      `).bind(tx, params.event, params.ref_transaction_id, params.user_id, params.task_id,
+      `).bind(tx, params.event, params.ref_transaction_id || "", params.user_id, params.task_id,
         params.order_id, params.offer_name, payoutUsdMicros, amountPoints, params.currency,
         eventTime, now).run();
       await db.prepare(`
@@ -2369,13 +2391,12 @@ async function handleTasqoPostback(request, env) {
       `).bind(tx, params.user_id, params.task_id, params.order_id, params.offer_name,
         amountPoints, rewardUnits, payoutUsdMicros, params.currency,
         reversedFirst ? "REVERSED" : "APPROVED", reversedFirst ? "REVERSED" : "PENDING_FUNDS",
-        /^\d+$/.test(params.reversible_until) ? Number(params.reversible_until) : null, now, now).run();
-      const saved = await db.prepare("SELECT telegram_id, amount_points FROM tasqo_conversions WHERE transaction_id = ?").bind(tx).first();
-      if (!saved || saved.telegram_id !== params.user_id || Number(saved.amount_points) !== amountPoints) {
+        tasqoReversibleUntil(params.reversible_until), now, now).run();
+      const saved = await db.prepare("SELECT telegram_id, amount_points, task_id FROM tasqo_conversions WHERE transaction_id = ?").bind(tx).first();
+      if (!saved || saved.telegram_id !== params.user_id || Number(saved.amount_points) !== amountPoints || saved.task_id !== params.task_id) {
         return new Response("TRANSACTION CONFLICT", { status: 409 });
       }
-      // Close the race where the reversal callback inserted its reference
-      // after the initial lookup but before this approval was inserted.
+      // Re-check after insert to cover a reversal racing with this approval.
       const lateReversal = await db.prepare(
         "SELECT 1 AS found FROM tasqo_reversal_refs WHERE ref_transaction_id = ? LIMIT 1"
       ).bind(tx).first();
@@ -2390,8 +2411,8 @@ async function handleTasqoPostback(request, env) {
       return new Response("OK", { status: 200 });
     }
 
-    // A reversal is a separate callback transaction and points to the original approval.
-    const ref = params.ref_transaction_id;
+    // A reversal is a distinct callback transaction and references the credit.
+    const ref = params.ref_transaction_id || "";
     if (!/^[A-Za-z0-9_-]{8,128}$/.test(ref)) return new Response("MISSING REVERSAL REFERENCE", { status: 400 });
     await db.prepare(`
       INSERT OR IGNORE INTO tasqo_callbacks
