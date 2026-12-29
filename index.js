@@ -188,7 +188,10 @@ function isAdsLabExemptRoute(path) {
     // Do not classify the bot server's hosting IP as an end-user IP.
     path === "/daily-bonus-access" ||
     path === "/daily-bonus-challenge" ||
-    path === "/daily-bonus-claim";
+    path === "/daily-bonus-claim" ||
+    // Offerwall.GG server callback is exempt from end-user IP screening;
+    // every request is authenticated with the placement HMAC secret.
+    path === "/offerwall-postback";
 }
 
 
@@ -277,6 +280,18 @@ export default {
       if (path === "/litebits-callback" && request.method === "POST") {
         return await handleLiteBitsCallback(request, env);
        }
+
+      if (path === "/offerwall-link" && request.method === "POST") {
+        return await handleOfferwallLink(request, env);
+      }
+
+      if (path === "/offerwall-history" && request.method === "POST") {
+        return await handleOfferwallHistory(request, env);
+      }
+
+      if (path === "/offerwall-postback" && request.method === "GET") {
+        return await handleOfferwallPostback(request, env);
+      }
 
       if (path === "/daily-bonus-claim" && request.method === "POST") {
   return await handleDailyBonusClaim(request, env);
@@ -1897,6 +1912,300 @@ async function handleMonetagRevenueImport(request, env) {
 }
 
 // ============================================================
+// ============================================================
+// OFFERWALL.GG — SIGNED WALL LINKS, CONVERSION LEDGER, POSTBACKS
+// Rewards remain pending until provider funds are actually received.
+// No FaucetPay payment is attempted by this integration stage.
+// ============================================================
+
+const OFFERWALL_POINTS_PER_USD = 700;
+const OFFERWALL_POINTS_PER_USDT = 1000;
+
+function parseOfferwallPoints(rawAmount) {
+  if (typeof rawAmount !== "string" || rawAmount.length > 32) return null;
+  const match = rawAmount.match(/^(-?)(0|[1-9]\d{0,8})(?:\.(\d{1,4}))?$/);
+  if (!match) return null;
+
+  const sign = match[1] === "-" ? -1 : 1;
+  const whole = Number(match[2]);
+  const fraction = Number(String(match[3] || "").padEnd(4, "0"));
+  const scaled = whole * 10000 + fraction;
+
+  if (!Number.isSafeInteger(scaled) || scaled <= 0 || scaled > 10000000000000) {
+    return null;
+  }
+
+  return { sign, pointsScaled: scaled };
+}
+
+async function handleOfferwallLink(request, env) {
+  try {
+    const { user } = await authenticateRequest(request, env);
+    const db = getDatabase(env);
+    await requireChannelAccess(db, env, user.id);
+
+    const registeredUser = await getRegisteredUser(db, user.id);
+    if (!registeredUser || !validFaucetPayEmail(registeredUser.faucetpay_email)) {
+      return jsonResponse({
+        ok: false,
+        error: "Register your FaucetPay email before opening Offerwall Rewards."
+      }, 403);
+    }
+
+    const publicKey = String(env.OFFERWALL_PUBLIC_KEY || "").trim();
+    const secret = String(env.OFFERWALL_SECRET || "");
+    if (!/^[a-f0-9]{32}$/i.test(publicKey) || !secret) {
+      console.error("Offerwall configuration is incomplete.");
+      return jsonResponse({
+        ok: false,
+        error: "Offerwall is being configured. Please try again later."
+      }, 503);
+    }
+
+    // Offerwall.GG requires sorted appId/userId parameters for the
+    // signed-link HMAC. The secret never reaches the browser.
+    const signedParams = [
+      ["appId", publicKey],
+      ["userId", user.id]
+    ].sort(([a], [b]) => a.localeCompare(b));
+    const canonical = signedParams
+      .map(([key, value]) => `${key}=${encodeURIComponent(value)}`)
+      .join("&");
+    const signature = bytesToHex(await hmacSha256(
+      new TextEncoder().encode(secret),
+      canonical
+    ));
+
+    const wallUrl = `https://offerwall.gg/wall/${publicKey}?userId=${encodeURIComponent(user.id)}&signature=${signature}`;
+
+    return jsonResponse({ ok: true, wall_url: wallUrl });
+  } catch (error) {
+    console.error("Offerwall link error:", error);
+    return jsonResponse({
+      ok: false,
+      error: error.message || "Unable to open Offerwall right now."
+    }, 400);
+  }
+}
+
+async function handleOfferwallHistory(request, env) {
+  try {
+    const { user } = await authenticateRequest(request, env);
+    const db = getDatabase(env);
+    await requireChannelAccess(db, env, user.id);
+
+    const rows = await db.prepare(`
+      SELECT
+        transaction_id,
+        points_scaled,
+        reward_units,
+        provider_status,
+        settlement_status,
+        created_at,
+        updated_at
+      FROM offerwall_conversions
+      WHERE telegram_id = ?
+      ORDER BY created_at DESC
+      LIMIT 20
+    `).bind(user.id).all();
+
+    return jsonResponse({ ok: true, conversions: rows.results || [] });
+  } catch (error) {
+    console.error("Offerwall history error:", error);
+    return jsonResponse({
+      ok: false,
+      error: error.message || "Unable to load Offerwall history."
+    }, 400);
+  }
+}
+
+async function handleOfferwallPostback(request, env) {
+  try {
+    const url = new URL(request.url);
+    const userId = String(url.searchParams.get("user") || "");
+    const transactionId = String(url.searchParams.get("tx") || "");
+    const rawAmount = url.searchParams.get("amount");
+    const status = String(url.searchParams.get("status") || "").toLowerCase();
+    const test = String(url.searchParams.get("test") || "0");
+    const receivedSignature = String(
+      url.searchParams.get("sig") || url.searchParams.get("signature") || ""
+    ).toLowerCase();
+    const secret = String(env.OFFERWALL_SECRET || "");
+
+    if (!secret) {
+      console.error("Offerwall postback received without OFFERWALL_SECRET.");
+      return new Response("NOT CONFIGURED", { status: 503 });
+    }
+
+    if (
+      !userId || userId.length > 32 ||
+      !/^[A-Za-z0-9_-]{1,128}$/.test(transactionId) ||
+      typeof rawAmount !== "string" || rawAmount.length > 32 ||
+      !/^[a-f0-9]{64}$/.test(receivedSignature) ||
+      !["credited", "reversed"].includes(status) ||
+      !["0", "1"].includes(test)
+    ) {
+      return new Response("INVALID REQUEST", { status: 400 });
+    }
+
+    // Verify exactly the provider's documented signed fields, preserving
+    // the original amount string (including a minus sign on reversals).
+    const expectedSignature = bytesToHex(await hmacSha256(
+      new TextEncoder().encode(secret),
+      `${userId}:${transactionId}:${rawAmount}`
+    ));
+
+    if (!timingSafeEqual(expectedSignature, receivedSignature)) {
+      console.warn("Offerwall postback rejected: invalid signature.");
+      return new Response("FORBIDDEN", { status: 403 });
+    }
+
+    // Dashboard test callbacks are signature-checked but never stored/credited.
+    // Their sample user/transaction identifiers need not be production IDs.
+    if (test === "1") return new Response("OK", { status: 200 });
+
+    if (!/^[1-9]\d{0,19}$/.test(userId) || transactionId.length < 8) {
+      return new Response("INVALID PRODUCTION IDENTIFIER", { status: 400 });
+    }
+
+    const parsed = parseOfferwallPoints(rawAmount);
+    if (!parsed) return new Response("INVALID AMOUNT", { status: 400 });
+    if ((status === "credited" && parsed.sign !== 1) ||
+        (status === "reversed" && parsed.sign !== -1)) {
+      return new Response("STATUS AMOUNT MISMATCH", { status: 400 });
+    }
+
+    const db = getDatabase(env);
+    const existing = await db.prepare(`
+      SELECT telegram_id, points_scaled, provider_status, settlement_status
+      FROM offerwall_conversions
+      WHERE transaction_id = ?
+    `).bind(transactionId).first();
+
+    if (existing) {
+      if (existing.telegram_id !== userId ||
+          Number(existing.points_scaled) !== parsed.pointsScaled) {
+        console.error("Offerwall transaction identity/amount mismatch:", transactionId);
+        return new Response("TRANSACTION MISMATCH", { status: 409 });
+      }
+
+      if (status === "credited") {
+        // Duplicate credit or a late original credit after a reversal:
+        // never restore a reversed transaction.
+        return new Response("OK", { status: 200 });
+      }
+
+      if (existing.provider_status === "REVERSED") {
+        return new Response("OK", { status: 200 });
+      }
+
+      const nextSettlementStatus = existing.settlement_status === "PENDING_FUNDS"
+        ? "REVERSED"
+        : "REVERSAL_AFTER_SETTLEMENT";
+
+      await db.prepare(`
+        UPDATE offerwall_conversions
+        SET provider_status = 'REVERSED',
+            settlement_status = ?,
+            last_callback_amount = ?,
+            updated_at = ?,
+            reversed_at = ?
+        WHERE transaction_id = ?
+          AND provider_status = 'CREDITED'
+      `).bind(
+        nextSettlementStatus,
+        rawAmount,
+        unixTime(),
+        unixTime(),
+        transactionId
+      ).run();
+
+      return new Response("OK", { status: 200 });
+    }
+
+    const now = unixTime();
+    const isCredit = status === "credited";
+    const rewardUnits = isCredit
+      ? Math.round(parsed.pointsScaled * 100000000 / (10000 * OFFERWALL_POINTS_PER_USDT))
+      : 0;
+    // pointsScaled stores Points at 4 decimal places. Convert Points to USD micros:
+    // (Points / 700) USD * 1,000,000, with Points = pointsScaled / 10,000.
+    const revenueUsdMicros = isCredit
+      ? Math.round(parsed.pointsScaled * 100 / OFFERWALL_POINTS_PER_USD)
+      : 0;
+
+    if (!Number.isSafeInteger(rewardUnits) || !Number.isSafeInteger(revenueUsdMicros)) {
+      return new Response("AMOUNT OUT OF RANGE", { status: 400 });
+    }
+
+    // A reversal arriving before its original credit is recorded as reversed.
+    // A later credit callback for this transaction will not resurrect it.
+    await db.prepare(`
+      INSERT OR IGNORE INTO offerwall_conversions (
+        transaction_id,
+        telegram_id,
+        points_scaled,
+        reward_units,
+        revenue_usd_micros,
+        provider_status,
+        settlement_status,
+        currency_amount,
+        last_callback_amount,
+        created_at,
+        updated_at,
+        reversed_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).bind(
+      transactionId,
+      userId,
+      parsed.pointsScaled,
+      rewardUnits,
+      revenueUsdMicros,
+      isCredit ? "CREDITED" : "REVERSED",
+      isCredit ? "PENDING_FUNDS" : "REVERSED",
+      String(Math.abs(Number(rawAmount))),
+      rawAmount,
+      now,
+      now,
+      isCredit ? null : now
+    ).run();
+
+    const saved = await db.prepare(`
+      SELECT telegram_id, points_scaled, provider_status, settlement_status
+      FROM offerwall_conversions
+      WHERE transaction_id = ?
+    `).bind(transactionId).first();
+
+    if (!saved || saved.telegram_id !== userId ||
+        Number(saved.points_scaled) !== parsed.pointsScaled) {
+      return new Response("TRANSACTION CONFLICT", { status: 409 });
+    }
+
+    // Close the narrow race where a reversal and its original credit arrive
+    // concurrently and the reversal's initial lookup saw no row.
+    if (status === "reversed" && saved.provider_status === "CREDITED") {
+      await db.prepare(`
+        UPDATE offerwall_conversions
+        SET provider_status = 'REVERSED',
+            settlement_status = CASE
+              WHEN settlement_status = 'PENDING_FUNDS' THEN 'REVERSED'
+              ELSE 'REVERSAL_AFTER_SETTLEMENT'
+            END,
+            last_callback_amount = ?,
+            updated_at = ?,
+            reversed_at = ?
+        WHERE transaction_id = ?
+          AND provider_status = 'CREDITED'
+      `).bind(rawAmount, unixTime(), unixTime(), transactionId).run();
+    }
+
+    return new Response("OK", { status: 200 });
+  } catch (error) {
+    console.error("Offerwall postback processing error:", error);
+    return new Response("TEMPORARY ERROR", { status: 500 });
+  }
+}
+
 // ADMIN: READ-ONLY DASHBOARD
 // ============================================================
 
@@ -2178,6 +2487,34 @@ async function handleAdminDashboard(request, env) {
       `).first()
     ]);
 
+    const offerwallSummary = await db.prepare(`
+      SELECT
+        provider_status,
+        settlement_status,
+        COUNT(*) AS conversion_count,
+        SUM(reward_units) AS reward_units,
+        SUM(revenue_usd_micros) AS revenue_usd_micros
+      FROM offerwall_conversions
+      GROUP BY provider_status, settlement_status
+      ORDER BY provider_status, settlement_status
+    `).all();
+
+    const offerwallRecent = await db.prepare(`
+      SELECT
+        transaction_id,
+        telegram_id,
+        points_scaled,
+        reward_units,
+        revenue_usd_micros,
+        provider_status,
+        settlement_status,
+        created_at,
+        updated_at
+      FROM offerwall_conversions
+      ORDER BY created_at DESC
+      LIMIT 25
+    `).all();
+
     const paidPaymentTotals = await db.prepare(`
       SELECT
         currency,
@@ -2257,6 +2594,12 @@ for (const row of paidReferralTotals.results || []) {
           statistics: referralStats || {},
           payouts: referralPayouts.results || [],
           paid_totals: paidReferralTotals.results || []
+        },
+
+        offerwall: {
+          conversions: offerwallSummary.results || [],
+          recent: offerwallRecent.results || [],
+          note: "Offerwall conversions remain pending until provider funds are received. Offerwall revenue is kept separate from Monetag revenue and estimated profit."
         },
 
         finance: {
