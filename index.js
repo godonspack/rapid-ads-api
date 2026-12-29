@@ -191,7 +191,9 @@ function isAdsLabExemptRoute(path) {
     path === "/daily-bonus-claim" ||
     // Offerwall.GG server callback is exempt from end-user IP screening;
     // every request is authenticated with the placement HMAC secret.
-    path === "/offerwall-postback";
+    path === "/offerwall-postback" ||
+    // Tasqo callback is authenticated using the placement HMAC secret.
+    path === "/tasqo-postback";
 }
 
 
@@ -291,6 +293,22 @@ export default {
 
       if (path === "/offerwall-postback" && request.method === "GET") {
         return await handleOfferwallPostback(request, env);
+      }
+
+      if (path === "/tasqo-link" && request.method === "POST") {
+        return await handleTasqoLink(request, env);
+      }
+
+      if (path === "/tasqo-history" && request.method === "POST") {
+        return await handleTasqoHistory(request, env);
+      }
+
+      if (path === "/tasqo-postback" && request.method === "GET") {
+        return await handleTasqoPostback(request, env);
+      }
+
+      if (path === "/admin/tasqo-settlement" && request.method === "POST") {
+        return await handleAdminTasqoSettlement(request, env);
       }
 
       if (path === "/daily-bonus-claim" && request.method === "POST") {
@@ -2206,6 +2224,226 @@ async function handleOfferwallPostback(request, env) {
   }
 }
 
+// ============================================================
+// TASQO WALL, VERIFIED POSTBACKS AND SETTLEMENT TRACKING
+// ============================================================
+
+const TASQO_PLACEMENT_ID = "MKSWXS";
+const TASQO_POINTS_PER_USD = 1000000;
+const TASQO_USDT_UNITS_PER_USD = 100000000;
+const TASQO_SIGNED_FIELDS = [
+  "transaction_id", "event", "user_id", "task_id", "order_id",
+  "offer_name", "payout", "amount", "currency", "ts", "ref_transaction_id",
+  "ip", "country", "reversible_until"
+];
+
+function tasqoRfc3986(value) {
+  return encodeURIComponent(String(value ?? "")).replace(/[!'()*]/g, ch =>
+    "%" + ch.charCodeAt(0).toString(16).toUpperCase()
+  );
+}
+
+function tasqoCanonical(params) {
+  return TASQO_SIGNED_FIELDS
+    .slice()
+    .sort()
+    .map(name => `${name}=${tasqoRfc3986(params[name] ?? "")}`)
+    .join("&");
+}
+
+function tasqoSafeAmount(raw) {
+  if (typeof raw !== "string" || !/^(0|[1-9]\d{0,11})$/.test(raw)) return null;
+  const n = Number(raw);
+  return Number.isSafeInteger(n) && n > 0 ? n : null;
+}
+
+function tasqoPayoutMicros(raw) {
+  if (typeof raw !== "string" || !/^(0|[1-9]\d{0,8})(?:\.\d{1,6})?$/.test(raw)) return null;
+  const [whole, fraction = ""] = raw.split(".");
+  const value = Number(whole) * 1000000 + Number(fraction.padEnd(6, "0"));
+  return Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+async function handleTasqoLink(request, env) {
+  try {
+    const { user } = await authenticateRequest(request, env);
+    const db = getDatabase(env);
+    await requireChannelAccess(db, env, user.id);
+    const registeredUser = await getRegisteredUser(db, user.id);
+    if (!registeredUser || !validFaucetPayEmail(registeredUser.faucetpay_email)) {
+      return jsonResponse({ ok: false, error: "Register your FaucetPay email before opening Tasqo Tasks." }, 403);
+    }
+    const secret = String(env.TASQO_SECRET || "");
+    if (!secret) {
+      console.error("Tasqo configuration is incomplete.");
+      return jsonResponse({ ok: false, error: "Tasqo is being configured. Please try again later." }, 503);
+    }
+    const ts = String(unixTime());
+    const sig = bytesToHex(await hmacSha256(
+      new TextEncoder().encode(secret), `${user.id}:${ts}`
+    ));
+    const wallUrl = `https://wall.tasqo.pro/w/${TASQO_PLACEMENT_ID}?uid=${encodeURIComponent(user.id)}&ts=${ts}&sig=${sig}&lang=en`;
+    return jsonResponse({ ok: true, wall_url: wallUrl });
+  } catch (error) {
+    console.error("Tasqo link error:", error);
+    return jsonResponse({ ok: false, error: error.message || "Unable to open Tasqo right now." }, 400);
+  }
+}
+
+async function handleTasqoHistory(request, env) {
+  try {
+    const { user } = await authenticateRequest(request, env);
+    const db = getDatabase(env);
+    await requireChannelAccess(db, env, user.id);
+    const rows = await db.prepare(`
+      SELECT transaction_id, task_id, order_id, offer_name, amount_points,
+             reward_units, payout_usd_micros, provider_status, settlement_status,
+             reversible_until, created_at, updated_at
+      FROM tasqo_conversions WHERE telegram_id = ?
+      ORDER BY created_at DESC LIMIT 30
+    `).bind(user.id).all();
+    return jsonResponse({ ok: true, conversions: rows.results || [] });
+  } catch (error) {
+    console.error("Tasqo history error:", error);
+    return jsonResponse({ ok: false, error: error.message || "Unable to load Tasqo history." }, 400);
+  }
+}
+
+async function handleTasqoPostback(request, env) {
+  try {
+    const url = new URL(request.url);
+    const params = {};
+    for (const key of TASQO_SIGNED_FIELDS) {
+      const values = url.searchParams.getAll(key);
+      if (values.length > 1) return new Response("DUPLICATE PARAMETER", { status: 400 });
+      params[key] = values.length ? values[0] : "";
+    }
+    const signatureValues = url.searchParams.getAll("sig");
+    const secret = String(env.TASQO_SECRET || "");
+    if (!secret) return new Response("NOT CONFIGURED", { status: 503 });
+    if (signatureValues.length !== 1 || !/^[a-f0-9]{64}$/.test(signatureValues[0]) ||
+        !/^[A-Za-z0-9_-]{8,128}$/.test(params.transaction_id) ||
+        !["approved", "reversed", "revision_requested", "rejected", "stage_available", "test"].includes(params.event) ||
+        !/^[1-9]\d{0,19}$/.test(params.user_id) ||
+        !/^(0|[1-9]\d{0,11})$/.test(params.amount) ||
+        !/^(0|[1-9]\d{0,8})(?:\.\d{1,6})?$/.test(params.payout) ||
+        !/^\d{10}$/.test(params.ts)) {
+      return new Response("INVALID REQUEST", { status: 400 });
+    }
+    const expected = bytesToHex(await hmacSha256(
+      new TextEncoder().encode(secret), tasqoCanonical(params)
+    ));
+    if (!timingSafeEqual(expected, signatureValues[0])) return new Response("FORBIDDEN", { status: 403 });
+    const now = unixTime();
+    const eventTime = Number(params.ts);
+    if (!Number.isSafeInteger(eventTime) || Math.abs(now - eventTime) > 86400) {
+      return new Response("STALE CALLBACK", { status: 400 });
+    }
+    if (params.event === "test") return new Response("OK", { status: 200 });
+    if (["revision_requested", "rejected", "stage_available"].includes(params.event)) {
+      return new Response("OK", { status: 200 });
+    }
+    const amountPoints = tasqoSafeAmount(params.amount);
+    const payoutUsdMicros = tasqoPayoutMicros(params.payout);
+    if (amountPoints === null || payoutUsdMicros === null) return new Response("INVALID AMOUNT", { status: 400 });
+    const db = getDatabase(env);
+    const tx = params.transaction_id;
+    if (params.event === "approved") {
+      const reversedFirst = await db.prepare(
+        "SELECT 1 AS found FROM tasqo_reversal_refs WHERE ref_transaction_id = ? LIMIT 1"
+      ).bind(tx).first();
+      const rewardUnits = Math.round(amountPoints * TASQO_USDT_UNITS_PER_USD / TASQO_POINTS_PER_USD);
+      if (!Number.isSafeInteger(rewardUnits) || rewardUnits <= 0) return new Response("AMOUNT OUT OF RANGE", { status: 400 });
+      await db.prepare(`
+        INSERT OR IGNORE INTO tasqo_callbacks
+          (transaction_id,event,ref_transaction_id,user_id,task_id,order_id,offer_name,payout_usd_micros,amount_points,currency,ts,created_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+      `).bind(tx, params.event, params.ref_transaction_id, params.user_id, params.task_id,
+        params.order_id, params.offer_name, payoutUsdMicros, amountPoints, params.currency,
+        eventTime, now).run();
+      await db.prepare(`
+        INSERT OR IGNORE INTO tasqo_conversions
+          (transaction_id,telegram_id,task_id,order_id,offer_name,amount_points,reward_units,payout_usd_micros,
+           currency,provider_status,settlement_status,reversible_until,created_at,updated_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+      `).bind(tx, params.user_id, params.task_id, params.order_id, params.offer_name,
+        amountPoints, rewardUnits, payoutUsdMicros, params.currency,
+        reversedFirst ? "REVERSED" : "APPROVED", reversedFirst ? "REVERSED" : "PENDING_FUNDS",
+        /^\d+$/.test(params.reversible_until) ? Number(params.reversible_until) : null, now, now).run();
+      const saved = await db.prepare("SELECT telegram_id, amount_points FROM tasqo_conversions WHERE transaction_id = ?").bind(tx).first();
+      if (!saved || saved.telegram_id !== params.user_id || Number(saved.amount_points) !== amountPoints) {
+        return new Response("TRANSACTION CONFLICT", { status: 409 });
+      }
+      // Close the race where the reversal callback inserted its reference
+      // after the initial lookup but before this approval was inserted.
+      const lateReversal = await db.prepare(
+        "SELECT 1 AS found FROM tasqo_reversal_refs WHERE ref_transaction_id = ? LIMIT 1"
+      ).bind(tx).first();
+      if (lateReversal) {
+        await db.prepare(`
+          UPDATE tasqo_conversions SET provider_status = 'REVERSED',
+            settlement_status = CASE WHEN settlement_status = 'PENDING_FUNDS' THEN 'REVERSED' ELSE 'REVERSAL_AFTER_SETTLEMENT' END,
+            updated_at = ?, reversed_at = ?
+          WHERE transaction_id = ? AND provider_status = 'APPROVED'
+        `).bind(unixTime(), unixTime(), tx).run();
+      }
+      return new Response("OK", { status: 200 });
+    }
+
+    // A reversal is a separate callback transaction and points to the original approval.
+    const ref = params.ref_transaction_id;
+    if (!/^[A-Za-z0-9_-]{8,128}$/.test(ref)) return new Response("MISSING REVERSAL REFERENCE", { status: 400 });
+    await db.prepare(`
+      INSERT OR IGNORE INTO tasqo_callbacks
+        (transaction_id,event,ref_transaction_id,user_id,task_id,order_id,offer_name,payout_usd_micros,amount_points,currency,ts,created_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+    `).bind(tx, params.event, ref, params.user_id, params.task_id, params.order_id,
+      params.offer_name, payoutUsdMicros, amountPoints, params.currency, eventTime, now).run();
+    const callbackSaved = await db.prepare(
+      "SELECT event, ref_transaction_id, user_id, amount_points FROM tasqo_callbacks WHERE transaction_id = ?"
+    ).bind(tx).first();
+    if (!callbackSaved || callbackSaved.event !== "reversed" || callbackSaved.ref_transaction_id !== ref ||
+        callbackSaved.user_id !== params.user_id || Number(callbackSaved.amount_points) !== amountPoints) {
+      return new Response("TRANSACTION CONFLICT", { status: 409 });
+    }
+    await db.prepare(`INSERT OR IGNORE INTO tasqo_reversal_refs (ref_transaction_id,reversal_transaction_id,created_at) VALUES (?,?,?)`)
+      .bind(ref, tx, now).run();
+    await db.prepare(`
+      UPDATE tasqo_conversions
+      SET provider_status = 'REVERSED',
+          settlement_status = CASE WHEN settlement_status = 'PENDING_FUNDS' THEN 'REVERSED' ELSE 'REVERSAL_AFTER_SETTLEMENT' END,
+          updated_at = ?, reversed_at = ?
+      WHERE transaction_id = ? AND telegram_id = ? AND provider_status = 'APPROVED'
+    `).bind(now, now, ref, params.user_id).run();
+    return new Response("OK", { status: 200 });
+  } catch (error) {
+    console.error("Tasqo postback processing error:", error);
+    return new Response("TEMPORARY ERROR", { status: 500 });
+  }
+}
+
+async function handleAdminTasqoSettlement(request, env) {
+  const body = await readJson(request);
+  if (!body || typeof body.initData !== "string") return jsonResponse({ ok: false, error: "Administrator Telegram session is required." }, 401);
+  let admin;
+  try { admin = await verifyTelegramInitData(body.initData, env.TELEGRAM_BOT_TOKEN); }
+  catch { return jsonResponse({ ok: false, error: "Administrator Telegram authentication failed or expired." }, 401); }
+  const allowed = String(env.DEVICE_ADMIN_IDS || "").split(",").map(x => x.trim()).filter(Boolean);
+  if (!allowed.includes(admin.id)) throw new DeviceAdminError();
+  const db = getDatabase(env);
+  await requireExistingAdminDeviceBinding(db, admin.id, body.installation_id);
+  const transactionId = String(body.transaction_id || "");
+  if (!/^[A-Za-z0-9_-]{8,128}$/.test(transactionId) || body.confirm_funds_received !== true) {
+    return jsonResponse({ ok: false, error: "A valid Tasqo transaction ID and explicit funds-received confirmation are required." }, 400);
+  }
+  const result = await db.prepare(`
+    UPDATE tasqo_conversions SET settlement_status = 'FUNDS_RECEIVED', updated_at = ?, funds_received_at = ?
+    WHERE transaction_id = ? AND provider_status = 'APPROVED' AND settlement_status = 'PENDING_FUNDS'
+  `).bind(unixTime(), unixTime(), transactionId).run();
+  if (!result.meta?.changes) return jsonResponse({ ok: false, error: "Transaction not found, already processed, or reversed." }, 409);
+  return jsonResponse({ ok: true, transaction_id: transactionId, settlement_status: "FUNDS_RECEIVED", note: "Funds receipt recorded. Reward is eligible for payout processing; no automatic FaucetPay payment was initiated." });
+}
+
 // ADMIN: READ-ONLY DASHBOARD
 // ============================================================
 
@@ -2515,6 +2753,21 @@ async function handleAdminDashboard(request, env) {
       LIMIT 25
     `).all();
 
+    const tasqoSummary = await db.prepare(`
+      SELECT provider_status, settlement_status, COUNT(*) AS conversion_count,
+             SUM(amount_points) AS amount_points, SUM(reward_units) AS reward_units,
+             SUM(payout_usd_micros) AS payout_usd_micros
+      FROM tasqo_conversions GROUP BY provider_status, settlement_status
+      ORDER BY provider_status, settlement_status
+    `).all();
+
+    const tasqoRecent = await db.prepare(`
+      SELECT transaction_id, telegram_id, task_id, order_id, offer_name, amount_points,
+             reward_units, payout_usd_micros, currency, provider_status, settlement_status,
+             reversible_until, created_at, updated_at, funds_received_at, reversed_at
+      FROM tasqo_conversions ORDER BY created_at DESC LIMIT 30
+    `).all();
+
     const paidPaymentTotals = await db.prepare(`
       SELECT
         currency,
@@ -2600,6 +2853,13 @@ for (const row of paidReferralTotals.results || []) {
           conversions: offerwallSummary.results || [],
           recent: offerwallRecent.results || [],
           note: "Offerwall conversions remain pending until provider funds are received. Offerwall revenue is kept separate from Monetag revenue and estimated profit."
+        },
+
+        tasqo: {
+          conversions: tasqoSummary.results || [],
+          recent: tasqoRecent.results || [],
+          points_per_usd: TASQO_POINTS_PER_USD,
+          note: "Tasqo rewards remain pending until an administrator confirms receipt of the corresponding provider funds. Funds-received status does not initiate an automatic FaucetPay payment."
         },
 
         finance: {
